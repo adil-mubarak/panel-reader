@@ -177,7 +177,7 @@ func buildDetectionReport(frames []Panel) DetectionReport {
 	}
 	confidenceCount, overlapPairs := 0, 0
 	for i, f := range frames {
-		if strings.Contains(f.ModelVersion, "roboflow/") {
+		if strings.Contains(f.ModelVersion, "roboflow/") || strings.HasPrefix(f.ModelVersion, "browser/") {
 			report.AICandidateCount++
 		}
 		if strings.Contains(f.ModelVersion, "structural/") || strings.Contains(f.ModelVersion, "structural-") {

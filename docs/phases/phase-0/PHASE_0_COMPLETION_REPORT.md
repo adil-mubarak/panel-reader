@@ -5,14 +5,14 @@
 
 ## Deliverables
 
-1. [Repository audit](REPOSITORY_AUDIT.md)
-2. [Current architecture](CURRENT_ARCHITECTURE.md)
-3. [Current API contracts](CURRENT_API_CONTRACTS.md)
-4. [Current AI pipeline](CURRENT_AI_PIPELINE.md)
-5. [Baseline test report](BASELINE_TEST_REPORT.md)
-6. [Baseline performance report](BASELINE_PERFORMANCE_REPORT.md)
-7. [Security audit](SECURITY_AUDIT.md)
-8. [Migration gap analysis](MIGRATION_GAP_ANALYSIS.md)
+1. [Repository audit](./REPOSITORY_AUDIT.md)
+2. [Current architecture](./CURRENT_ARCHITECTURE.md)
+3. [Current API contracts](./CURRENT_API_CONTRACTS.md)
+4. [Current AI pipeline](./CURRENT_AI_PIPELINE.md)
+5. [Baseline test report](./BASELINE_TEST_REPORT.md)
+6. [Baseline performance report](./BASELINE_PERFORMANCE_REPORT.md)
+7. [Security audit](./SECURITY_AUDIT.md)
+8. [Migration gap analysis](./MIGRATION_GAP_ANALYSIS.md)
 9. This completion report
 
 ## Agent reviews

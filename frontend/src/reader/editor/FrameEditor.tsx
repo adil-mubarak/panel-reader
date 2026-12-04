@@ -21,13 +21,18 @@ interface DetectionReport {
   recoveredPanelCount?: number;
 }
 
-export function FrameEditor({ image, initialFrames, reviewStatus, detectionReport, onSave, onDetect, onApprove, onExport, onCancel }: {
+export function FrameEditor({ image, initialFrames, reviewStatus, detectionReport, contentType, detectionProvider, localInferenceAvailable, localInferenceStatus, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel }: {
   image: string;
   initialFrames: FocusFrame[];
   reviewStatus: string;
   detectionReport: DetectionReport;
+  contentType: "comic" | "manga" | "webtoon";
+  detectionProvider: "server" | "browser";
+  localInferenceAvailable: boolean;
+  localInferenceStatus: string;
+  onDetectionProviderChange: (provider: "server" | "browser") => void;
   onSave: (frames: FocusFrame[]) => Promise<void>;
-  onDetect: (reset: boolean) => Promise<FocusFrame[]>;
+  onDetect: (reset: boolean, signal: AbortSignal, onProgress: (message: string) => void, onCommitStart: () => void) => Promise<FocusFrame[]>;
   onApprove: (approved: boolean) => Promise<void>;
   onExport: (format: "yolo" | "coco") => void;
   onCancel: () => void;
@@ -39,19 +44,35 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [detecting, setDetecting] = useState(false);
+  const [committingDetection, setCommittingDetection] = useState(false);
+  const [detectionProgress, setDetectionProgress] = useState("");
+  const [detectionSummary, setDetectionSummary] = useState("");
   const [approving, setApproving] = useState(false);
   const [draggedOrder, setDraggedOrder] = useState<number | null>(null);
   const [dirty, setDirty] = useState(false);
   const [undo, setUndo] = useState<FocusFrame[][]>([]);
   const [redo, setRedo] = useState<FocusFrame[][]>([]);
   const framesRef = useRef(frames);
+  const detectingRef = useRef(false);
+  const savingRef = useRef(false);
+  const detectionAbortRef = useRef<AbortController | null>(null);
+  const committingDetectionRef = useRef(false);
+  const mountedRef = useRef(true);
   framesRef.current = frames;
 
   useEffect(() => {
-    if (!dirty || drag) return;
+    if (!dirty || drag || detecting) return;
     const timer = window.setTimeout(() => void save(), 900);
     return () => window.clearTimeout(timer);
-  }, [dirty, drag, frames]);
+  }, [dirty, drag, frames, detecting]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (!committingDetectionRef.current) detectionAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     function warn(event: BeforeUnloadEvent) {
@@ -72,7 +93,7 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   }
 
   function startDrag(event: PointerEvent, mode: DragState["mode"], pointIndex?: number) {
-    if (!frames[selected]) return;
+    if (detectingRef.current || !frames[selected]) return;
     const bounds = event.currentTarget.closest(".editor-canvas")!.getBoundingClientRect();
     setUndo((history) => [...history.slice(-29), frames.map((frame) => ({ ...frame, polygon: frame.polygon.map((point) => ({ ...point })) }))]);
     setRedo([]);
@@ -82,7 +103,7 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   }
 
   function moveDrag(event: PointerEvent<HTMLDivElement>) {
-    if (!drag) return;
+    if (detectingRef.current || !drag) return;
     const bounds = event.currentTarget.getBoundingClientRect();
     const x = (event.clientX - bounds.left) / bounds.width;
     const y = (event.clientY - bounds.top) / bounds.height;
@@ -240,14 +261,19 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   }
 
   async function save() {
+    if (savingRef.current || detectingRef.current) return false;
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
       await onSave(framesRef.current.map((frame, index) => ({ ...frame, order: index + 1, source: frame.source === "detected" ? "manual_edited" : frame.source })));
       setDirty(false);
+      return true;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save frames.");
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -292,26 +318,55 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   }
 
   function done() {
+    if (!committingDetectionRef.current) detectionAbortRef.current?.abort();
     if (dirty && !window.confirm("Discard unsaved frame changes?")) return;
     onCancel();
   }
 
   async function detect() {
+    if (detectingRef.current || savingRef.current) return;
     const hasManual = frames.some((frame) => frame.source === "manual" || frame.source === "manual_edited");
     if (hasManual && !window.confirm("Automatic detection will replace your manual frames on this page. Continue?")) return;
+    const controller = new AbortController();
+    let lastProgress = "";
+    detectionAbortRef.current = controller;
+    committingDetectionRef.current = false;
+    detectingRef.current = true;
     setDetecting(true);
+    setCommittingDetection(false);
+    setDetectionProgress(detectionProvider === "browser" ? "Preparing on-device inference…" : "Contacting server detector…");
     setError("");
     try {
-      const detected = await onDetect(hasManual);
+      const detected = await onDetect(hasManual, controller.signal, (progress) => {
+        lastProgress = progress;
+        if (mountedRef.current && !controller.signal.aborted) setDetectionProgress(progress);
+      }, () => {
+        committingDetectionRef.current = true;
+        if (mountedRef.current) setCommittingDetection(true);
+      });
+      if (controller.signal.aborted || !mountedRef.current) return;
       setFrames(detected);
       setSelected(0);
       setSelectedFrames(new Set([0]));
       setDirty(false);
+      setDetectionSummary(lastProgress || "Detection complete.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not detect panels.");
+      if (!(cause instanceof Error && cause.name === "AbortError")) setError(cause instanceof Error ? cause.message : "Could not detect panels.");
     } finally {
-      setDetecting(false);
+      if (detectionAbortRef.current === controller) detectionAbortRef.current = null;
+      detectingRef.current = false;
+      if (mountedRef.current) {
+        setDetecting(false);
+        setCommittingDetection(false);
+        setDetectionProgress("");
+      }
     }
+  }
+
+  function cancelDetection() {
+    if (committingDetectionRef.current) return;
+    detectionAbortRef.current?.abort();
+    setDetectionProgress("Cancelling inference…");
   }
 
   async function approve() {
@@ -333,8 +388,16 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
       <aside className="editor-tools">
         <div><span className="tool-kicker">Frame editor</span><strong>Correct the reading path</strong></div>
         <p>Choose a frame, then drag its center to move it or its corner to resize it. Changes auto-save after you finish editing.</p>
-        <div className="editor-actions">
-          <button className="detect-action" disabled={detecting} onClick={() => void detect()}>{detecting ? "Detecting..." : "Auto detect"}</button>
+        {contentType === "manga" && <label>Auto detect provider
+          <select aria-label="Auto detect provider" value={detectionProvider} disabled={detecting || saving} onChange={(event) => onDetectionProviderChange(event.target.value as "server" | "browser")}>
+            <option value="server">Server detection (default)</option>
+            <option value="browser" disabled={!localInferenceAvailable}>On-device Manga model</option>
+          </select>
+          <small>{localInferenceAvailable ? "Runs locally; no server/cloud fallback on error." : localInferenceStatus}</small>
+        </label>}
+        <div className="editor-actions" style={{ pointerEvents: detecting ? "none" : undefined }}>
+          <button className="detect-action" disabled={detecting || saving} onClick={() => void detect()}>{detecting ? committingDetection ? "Submitting candidates…" : "Detecting..." : "Auto detect"}</button>
+          {detecting && !committingDetection && <button onClick={cancelDetection} style={{ pointerEvents: "auto" }}>Cancel detection</button>}
           <button disabled={active?.shapeType !== "rectangle"} onClick={() => splitFrame("horizontal")}>Split ↕</button>
           <button disabled={active?.shapeType !== "rectangle"} onClick={() => splitFrame("vertical")}>Split ↔</button>
           <button disabled={selectedFrames.size < 2} onClick={mergeFrames}>Merge</button>
@@ -348,17 +411,17 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
           <button disabled={!undo.length} onClick={undoChange}>Undo</button>
           <button disabled={!redo.length} onClick={redoChange}>Redo</button>
         </div>
-        <ol className="frame-list">
+        <ol className="frame-list" style={{ pointerEvents: detecting ? "none" : undefined }}>
           {frames.map((frame, index) => <li draggable key={index} onDragStart={() => setDraggedOrder(index)} onDragOver={(event) => event.preventDefault()} onDrop={() => dropOrder(index)}><button className={selected === index ? "active" : ""} onClick={() => toggleSelected(index)}><span className={`selection-dot${selectedFrames.has(index) ? " selected" : ""}`} />Frame {index + 1}{frame.confidence !== undefined && <small className={frame.confidence < .5 ? "low" : frame.confidence < .85 ? "review" : "likely"}>{Math.round(frame.confidence * 100)}%</small>}</button></li>)}
         </ol>
-        <section className={`review-card status-${reviewStatus}`}>
+        <section className={`review-card status-${reviewStatus}`} style={{ pointerEvents: detecting ? "none" : undefined }}>
           <div><span>Page review</span><strong>{reviewStatus.replaceAll("_", " ")}</strong></div>
           <dl><div><dt>Coverage</dt><dd>{Math.round((detectionReport.coverage || 0) * 100)}%</dd></div><div><dt>Frames</dt><dd>{detectionReport.panelCount || frames.length}</dd></div>{detectionReport.aiCandidateCount !== undefined && <div><dt>AI</dt><dd>{detectionReport.aiCandidateCount}</dd></div>}{detectionReport.structuralCandidateCount !== undefined && <div><dt>Structure</dt><dd>{detectionReport.structuralCandidateCount}</dd></div>}{!!detectionReport.recoveredPanelCount && <div><dt>Recovered</dt><dd>+{detectionReport.recoveredPanelCount}</dd></div>}</dl>
           {!!detectionReport.warnings?.length && <ul>{detectionReport.warnings.map((warning) => <li key={warning}>{warning.replaceAll("_", " ")}</li>)}</ul>}
           <button disabled={approving || dirty} onClick={() => void approve()}>{approving ? "Updating..." : reviewStatus === "approved" ? "Unapprove page" : "Approve page"}</button>
           <div className="export-actions"><button onClick={() => onExport("yolo")}>Export YOLO</button><button onClick={() => onExport("coco")}>Export COCO</button></div>
         </section>
-        {active && <div className="frame-properties">
+        {active && <div className="frame-properties" style={{ pointerEvents: detecting ? "none" : undefined }}>
           <label>Name<input value={active.name} onChange={(event) => updateActive({ name: event.target.value })} /></label>
           <label>Type<select value={active.frameType} onChange={(event) => updateActive({ frameType: event.target.value as FocusFrame["frameType"] })}><option value="panel">Panel</option><option value="full_page">Full page</option><option value="focus">Focus</option><option value="speech">Speech</option><option value="object">Object</option></select></label>
           <label>Fit<select value={active.fitMode} onChange={(event) => updateActive({ fitMode: event.target.value as FocusFrame["fitMode"] })}><option value="contain">Contain</option><option value="cover">Cover</option></select></label>
@@ -370,11 +433,13 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
           {active.shapeType === "polygon" && <fieldset className="polygon-points"><legend>Polygon points</legend>{active.polygon.map((point, index) => <div key={index}><span>{index + 1}</span><input aria-label={`Point ${index + 1} X`} type="number" min="0" max="1" step="0.01" value={point.x} onChange={(event) => updatePoint(index, "x", Number(event.target.value))} /><input aria-label={`Point ${index + 1} Y`} type="number" min="0" max="1" step="0.01" value={point.y} onChange={(event) => updatePoint(index, "y", Number(event.target.value))} /><button disabled={active.polygon.length <= 3} onClick={() => removePoint(index)}>×</button></div>)}<button onClick={addPoint}>+ Point</button></fieldset>}
         </div>}
         <div className="save-status">{saving ? "Saving..." : dirty ? "Unsaved changes" : "Saved"}</div>
+        {detecting && detectionProgress && <p className="status" role="status" aria-live="polite">{detectionProgress}</p>}
+        {!detecting && detectionSummary && <p className="muted" role="status">{detectionSummary}</p>}
         {error && <p className="error" role="alert">{error}</p>}
         <div className="editor-commit"><button onClick={done}>Done</button><button className="save" disabled={saving || !dirty} onClick={() => void save()}>{saving ? "Saving..." : "Save now"}</button></div>
       </aside>
-      <div className="editor-canvas-wrap">
-        <div className="editor-canvas" onPointerMove={moveDrag} onPointerUp={() => setDrag(null)} onPointerCancel={() => setDrag(null)}>
+      <div className="editor-canvas-wrap" style={{ pointerEvents: detecting ? "none" : undefined }}>
+        <div className="editor-canvas" onPointerMove={moveDrag} onPointerUp={() => { if (!detectingRef.current) setDrag(null); }} onPointerCancel={() => { if (!detectingRef.current) setDrag(null); }}>
           <img src={image} alt="Page being framed" draggable={false} />
           <FrameOverlay frames={frames} selected={selected} onSelect={setSelected} />
           {active && active.shapeType === "rectangle" && (

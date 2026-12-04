@@ -73,7 +73,7 @@ The Go backend is the trusted owner of persisted comic data and validates extern
 - Keep `README.md`, API/setup guidance, and architecture descriptions accurate when behavior or developer workflows change.
 - Clearly label optional hosted and local AI paths, external prerequisites, and licensing considerations.
 - Never describe planned or partially implemented behavior as complete.
-- Use `AGENT_TEAM.md` for team roles, ownership, and delegation workflow.
+- Use `docs/team/AGENT_TEAM.md` for team roles, ownership, and delegation workflow.
 
 ## Git workflow
 

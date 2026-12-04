@@ -1,4 +1,4 @@
-.PHONY: help run debug debug-server backend backend-ai backend-structural frontend ai ai-build ai-local-build ai-local ai-health ai-venv dataset-prepare dataset-validate train-ai test build
+.PHONY: help run debug debug-server backend backend-ai backend-structural frontend ai ai-build ai-local-build ai-local ai-health ai-venv dataset-prepare dataset-validate train-ai test build browser-model
 
 DATASET ?= ai-service/dataset.yaml
 DATASET_SOURCE ?=
@@ -23,6 +23,7 @@ help:
 		'make ai-local-build Build the local Ultralytics AI image' \
 		'make ai-local       Run local checkpoint inference in Docker' \
 		'make ai-health      Query the AI service health endpoint' \
+		'make browser-model   Fetch the pinned browser panel model and attribution files' \
 		'make dataset-prepare DATASET_SOURCE=... DATASET_OUTPUT=...' \
 		'make dataset-validate DATASET=path/to/data.yaml' \
 		'make train-ai DATASET=... BASE=... EPOCHS=100 IMAGE_SIZE=1280 BATCH=8 DEVICE=0 FRACTION=1.0' \
@@ -71,6 +72,9 @@ ai-local:
 
 ai-health:
 	curl --fail --show-error http://127.0.0.1:8090/health
+
+browser-model:
+	python3 scripts/fetch_browser_panel_model.py
 
 ai-venv: ai-service/.venv/.requirements-local.stamp
 

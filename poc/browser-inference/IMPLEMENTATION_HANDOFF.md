@@ -34,7 +34,7 @@ Build command: `npm run build`.
 - Actual provider: WASM. Fallback: `WebGPU is present but no adapter is available; loaded the WASM session.`
 - Raw outputs: `output0` FP32 `[1,116,8400]` (974,400 elements); `output1` FP32 `[1,32,160,160]` (819,200 elements).
 - Structured result on each of the four fixtures: `generic_coco_segmentation`, 0 detections. Normalized geometry summary: empty array, so no per-detection bounds or polygons were produced. `mask_parity_status` was `unvalidated: no detections exercised mask decoding`.
-- A 30-run Western-fixture benchmark measured end-to-end inference p50 810.3 ms / p95 967.8 ms. Runtime WASM transfer was 29,521,271 bytes and peak Chromium process-tree RSS delta was 455,315,456 bytes (~434 MiB); see `../../INFERENCE_BENCHMARK.md` for method and limits.
+- A 30-run Western-fixture benchmark measured end-to-end inference p50 810.3 ms / p95 967.8 ms. Runtime WASM transfer was 29,521,271 bytes and peak Chromium process-tree RSS delta was 455,315,456 bytes (~434 MiB); see `../../docs/phases/phase-1/INFERENCE_BENCHMARK.md` for method and limits.
 - The earlier one-run console report recorded a resource 404 without capturing its URL. Follow-up identified it as the missing `/favicon.ico`; it did not prevent model loading or inference. No page errors were observed. Do not use this single-page observation to claim broader offline behavior.
 - Model SHA-256: `cc5e788a1940807371c4889d54322d4783c1e11630b0572b5ce4c8bf0432e82d` — matched.
 - Fixture SHA-256: `f68cf428d64bb90df4309ff05520c689b52e0b94cae844ece263322af276bd93`.

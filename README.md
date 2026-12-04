@@ -18,6 +18,36 @@ The frame editor includes conservative splash/no-panel fallback, adaptive rectan
 
 The editor also includes detection quality warnings, split/merge tools, page approval, and approved-page YOLO/COCO exports for building an authorised correction dataset.
 
+## Documentation
+
+See the [documentation index](./docs/README.md) for project guidance and the Phase 0, Phase 1, and Phase 2 reports, including their current approval status.
+
+## Experimental browser inference
+
+### Candidate and artifact
+
+The architect-approved candidate for the in-progress, opt-in browser inference path is `forkger/manga-panel-rfdetr`. Its model card describes a Manga-only, box-only detector of approximately 121 MB, under Apache-2.0, with Manga109-s attribution. In the recorded fetch, `make browser-model` installed the model plus upstream `LICENSE` and `NOTICE`; the ONNX file measured 120,592,688 bytes and SHA-256 matched `38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29`. The model binary is ignored/generated rather than committed. Follow the model card's attribution requirements before any redistribution.
+
+### Current scope
+
+Browser inference is opt-in for Manga; server detection remains the default when no browser preference is saved. The frontend checks model availability, runs the worker, converts box candidates, and submits them to Go using the approved request fields: `revision`, `imageWidth`, `imageHeight`, `coordinateSpace`, `modelId`, `modelRevision`, `modelSha256`, and `candidates`. This box-only model produces rectangular frames.
+
+### Verification snapshot
+
+- `cd frontend && npm run test:inference` — passed.
+- `cd frontend && npm run build` — passed.
+- Chromium 155.0.8059.84 ran the WASM worker. WebGPU returned no adapter on that host. This worker run did not exercise the integrated App/editor journey.
+- Python and Chromium each returned four boxes for the same checked-in synthetic 1000x1500 page. Greedy IoU matching produced mean IoU 0.997404 and maximum normalized-coordinate delta 0.000640. This is synthetic box parity, not representative quality.
+- ONNX Runtime Web 1.31.1 WASM CPU under Node.js 26.12.0 loaded the model and returned input/output names and shapes; this metadata smoke is separate from Chromium inference.
+
+### Open release gates
+
+Integrated reader flow and accessibility, authorized representative quality, supported-device performance, legal review, and release approval remain pending. Model download is optional and does not enable browser inference by itself. See [Phase 2 completion](./docs/phases/phase-2/PHASE_2_COMPLETION_REPORT.md) and the [documentation index](./docs/README.md) for current status and evidence.
+
+### Download the model
+
+For development work that needs the pinned artifact, run `make browser-model`. The command downloads the model and its `LICENSE`/`NOTICE` files into `frontend/public/models/` and checks the expected SHA-256; it requires network access. It is not part of normal setup.
+
 PDF import requires Poppler's `pdftocairo` command:
 
 ```sh
@@ -57,7 +87,7 @@ make run backend
 
 This is the standard backend target and defaults to `PANEL_READER_AI_URL=http://127.0.0.1:8090`, `PANEL_READER_AI_STORAGE_ROOT=/data`, and a `PANEL_READER_AI_TIMEOUT` of `120s` for slower hosted inference. Exported environment variables or Make variable assignments override these defaults. `make run backend-ai` remains an explicit alias for this AI-enabled target. For AI-free development using only the backend's built-in structural detector, use `make run backend-structural`.
 
-Run only one backend server at a time. If startup reports `bind: address already in use` on port `8080`, stop the earlier backend process in its terminal before starting `make run backend` again.
+Run only one backend server at a time. By default it listens on `127.0.0.1:8080`. Set `PANEL_READER_ADDR=:8080` only when you intentionally need to expose it on all interfaces; the API has no authentication, so do not expose it to an untrusted network. If startup reports `bind: address already in use` on port `8080`, stop the earlier backend process in its terminal before starting `make run backend` again.
 
 Then run the frontend in another terminal:
 
@@ -67,7 +97,9 @@ make run frontend
 
 See `ai-service/README.md` for hosted provider setup, health checks, and the local YOLO workflow.
 
-Open `http://localhost:5173`. Runtime data is stored under `storage/` by default.
+The frontend uses Vite 8.4.1 and binds to `127.0.0.1:5173` (strict port; startup fails if that port is occupied). Open `http://127.0.0.1:5173`. `npm install --package-lock-only --ignore-scripts --offline` completed and reported **0 vulnerabilities**; a separate npm audit endpoint query could not be completed because of registry DNS resolution failure. The install output is not an independent audit or security clearance.
+
+Runtime data is stored under `storage/` by default. Page image responses use `Cache-Control: private, max-age=31536000, immutable`.
 
 ### Backend debugging
 

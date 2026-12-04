@@ -380,6 +380,7 @@ func (a *App) Handler() http.Handler {
 	r.Get("/api/v1/comics/{comicID}/pages", a.listPages)
 	r.Post("/api/v1/comics/{comicID}/detect", a.detectComic)
 	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/detect", a.detectPage)
+	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/browser-detection", a.submitBrowserDetection)
 	r.Put("/api/v1/comics/{comicID}/pages/{pageNumber}/panels", a.replacePanels)
 	r.Get("/api/v1/comics/{comicID}/pages/{pageNumber}/frames", a.getFrames)
 	r.Put("/api/v1/comics/{comicID}/pages/{pageNumber}/frames", a.replaceFrames)
@@ -1206,7 +1207,7 @@ func (a *App) pageImage(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(a.config.StorageRoot, relative)
 	w.Header().Set("Content-Type", mediaType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	http.ServeFile(w, r, path)
 }
 

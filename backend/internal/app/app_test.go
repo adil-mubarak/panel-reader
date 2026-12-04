@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -266,6 +267,9 @@ func TestUploadComicAndReadPages(t *testing.T) {
 	}
 	if imageResponse.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("content type = %q", imageResponse.Header().Get("Content-Type"))
+	}
+	if cacheControl := imageResponse.Header().Get("Cache-Control"); !strings.HasPrefix(cacheControl, "private,") {
+		t.Fatalf("cache control = %q, want a private cache policy", cacheControl)
 	}
 }
 
