@@ -70,7 +70,7 @@ func (a *App) detectPanelsFile(ctx context.Context, path, comicID string, page i
 
 func markDetectionProvenance(frames []Panel, detector string) {
 	for i := range frames {
-		if detector == "roboflow" && strings.HasPrefix(frames[i].ModelVersion, "roboflow/") {
+		if detector == "roboflow" && (strings.HasPrefix(frames[i].ModelVersion, "roboflow/") || strings.HasPrefix(frames[i].ModelVersion, "gemini/")) {
 			continue
 		}
 		if detector == "roboflow" && frames[i].ModelVersion != "" {

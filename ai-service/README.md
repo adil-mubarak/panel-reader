@@ -46,7 +46,23 @@ PANEL_AI_UID=$(id -u) PANEL_AI_GID=$(id -g) \
   docker compose up -d --force-recreate panel-ai
 ```
 
-The default Docker image is lightweight and uses hosted Roboflow. It does not install PyTorch or Ultralytics. Configure `PANEL_AI_PROVIDER=roboflow`, `ROBOFLOW_API_KEY`, and `ROBOFLOW_MODEL_ID=comic-panel-detectors/7` in `.env`.
+The default Docker image is lightweight and uses hosted Roboflow. It does not install PyTorch or Ultralytics. Configure `PANEL_AI_PROVIDER=roboflow`, `ROBOFLOW_API_KEY`, and `ROBOFLOW_MODEL_ID=comic-panel-detectors/7` in `.env`. Hosted SDK calls use header-based API-key transport and require `inference-sdk` 1.5.0 or newer. Keep keys only in the ignored local `.env`; rotate any key that has been shared in chat or source control.
+
+### Gemini API
+
+Gemini is an optional hosted detector. To use Google's Gemini 4 Hydrogen model, set the following in your ignored local `.env`:
+
+```dotenv
+PANEL_AI_PROVIDER=gemini
+GEMINI_API_KEY=your_google_ai_studio_api_key
+GEMINI_MODEL=gemini-4-hydrogen
+```
+
+Each page is sent as a stateless Interactions API request (`store=false`) with `thinking_level=low` to reduce latency for this focused detection task. Automatic continuation and SDK retries are disabled; the AI service makes one short-delay retry only for a server error returned within five seconds, leaving the full request deadline within the Go backend's 120-second timeout. Gemini rate-limit errors return HTTP 429; upstream server errors return HTTP 503 and log the upstream status when available; other provider errors return HTTP 502. Detection lifecycle logs report provider, model, duration, status, and panel count without logging API keys, image paths, or upstream error bodies.
+
+`gemini-4-hydrogen` accepts image input according to Google's [model list](https://aistudio.google.com/docs/models). Google documents image object detection, segmentation, and schema-constrained JSON output in its [image understanding](https://aistudio.google.com/docs/image-understanding) and [structured output](https://aistudio.google.com/docs/structured-output) guides. Structured output makes responses easier to parse; it does not ensure panel coordinates are accurate. Comic-specific accuracy has not been benchmarked here, so compare it with Roboflow on representative pages before relying on it.
+
+Google's [pricing and data-use table](https://aistudio.google.com/docs/pricing) currently lists free-tier Gemini API content as usable to improve Google's products, while the paid tier is listed as not used for that purpose. Check the current terms and your [project's rate limits](https://aistudio.google.com/docs/rate-limits) before sending pages; quota varies by model and project. Only upload pages you are authorized to send to the selected hosted provider.
 
 For local checkpoint inference, `compose.local.yaml` builds `Dockerfile.local`, installs the substantially larger PyTorch and Ultralytics stack, and forces the local provider. If a selected provider is unavailable, Go safely uses its pure-Go gutter detector.
 

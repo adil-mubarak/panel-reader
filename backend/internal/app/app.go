@@ -146,7 +146,7 @@ func New(config Config, logger *slog.Logger) (*App, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if config.PanelDetectorTimeout <= 0 {
-		config.PanelDetectorTimeout = 30 * time.Second
+		config.PanelDetectorTimeout = 2 * time.Minute
 	}
 	if config.ImportTimeout <= 0 {
 		config.ImportTimeout = 2 * time.Hour

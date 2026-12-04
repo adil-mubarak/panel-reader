@@ -1,4 +1,4 @@
-.PHONY: help run debug debug-server backend backend-ai frontend ai ai-build ai-local-build ai-local ai-health ai-venv dataset-prepare dataset-validate train-ai test build
+.PHONY: help run debug debug-server backend backend-ai backend-structural frontend ai ai-build ai-local-build ai-local ai-health ai-venv dataset-prepare dataset-validate train-ai test build
 
 DATASET ?= ai-service/dataset.yaml
 DATASET_SOURCE ?=
@@ -9,13 +9,17 @@ IMAGE_SIZE ?= 1280
 BATCH ?= 8
 DEVICE ?=
 FRACTION ?= 1.0
+PANEL_READER_AI_URL ?= http://127.0.0.1:8090
+PANEL_READER_AI_STORAGE_ROOT ?= /data
+PANEL_READER_AI_TIMEOUT ?= 120s
 
 help:
 	@printf '%s\n' \
-		'make run backend   Run the Go API' \
+		'make run backend   Run the Go API with AI service defaults (localhost:8090, 120s timeout)' \
+		'make run backend-structural Run the Go API with built-in structural detection only' \
 		'make run frontend  Run the frontend development server' \
 		'make run ai        Run the Python panel detector in Docker' \
-		'make run backend-ai Run the Go API with the AI detector enabled' \
+		'make run backend-ai Alias for backend with the AI service enabled' \
 		'make ai-local-build Build the local Ultralytics AI image' \
 		'make ai-local       Run local checkpoint inference in Docker' \
 		'make ai-health      Query the AI service health endpoint' \
@@ -45,11 +49,13 @@ backend:
 ifeq ($(filter debug,$(MAKECMDGOALS)),debug)
 	@:
 else
-	go -C backend run ./cmd/server
+	PANEL_READER_AI_URL="$(PANEL_READER_AI_URL)" PANEL_READER_AI_STORAGE_ROOT="$(PANEL_READER_AI_STORAGE_ROOT)" PANEL_READER_AI_TIMEOUT="$(PANEL_READER_AI_TIMEOUT)" go -C backend run ./cmd/server
 endif
 
-backend-ai:
-	PANEL_READER_AI_URL=http://127.0.0.1:8090 PANEL_READER_AI_STORAGE_ROOT=/data go -C backend run ./cmd/server
+backend-ai: backend
+
+backend-structural:
+	PANEL_READER_AI_URL= PANEL_READER_AI_STORAGE_ROOT= go -C backend run ./cmd/server
 
 ai:
 	PANEL_AI_UID=$$(id -u) PANEL_AI_GID=$$(id -g) docker compose up panel-ai

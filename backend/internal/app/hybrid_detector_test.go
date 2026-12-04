@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"strings"
 	"testing"
 )
 
@@ -59,6 +60,23 @@ func TestFuseDetectionsIgnoresStructuralFullPage(t *testing.T) {
 	}
 	if got := fuseDetections(ai, fullPageDetection(), "ltr"); len(got) != 2 {
 		t.Fatalf("structural full-page changed AI result: %#v", got)
+	}
+}
+
+func TestFuseDetectionsPreservesGeminiProvenance(t *testing.T) {
+	ai := []Panel{panelBox(0, 0, .48, 1), panelBox(.52, 0, .48, 1)}
+	for i := range ai {
+		ai[i].Confidence, ai[i].ModelVersion = .9, "gemini/gemini-4-hydrogen"
+	}
+
+	got := fuseDetections(ai, fullPageDetection(), "ltr")
+	if len(got) != 2 {
+		t.Fatalf("got %d panels, want 2: %#v", len(got), got)
+	}
+	for _, panel := range got {
+		if !strings.HasPrefix(panel.ModelVersion, "hybrid/gemini/gemini-4-hydrogen;") {
+			t.Fatalf("Gemini provenance = %q", panel.ModelVersion)
+		}
 	}
 }
 

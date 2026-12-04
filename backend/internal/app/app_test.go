@@ -65,6 +65,33 @@ func TestImportTimeoutConfiguration(t *testing.T) {
 	}
 }
 
+func TestPanelDetectorTimeoutConfiguration(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		configured time.Duration
+		want       time.Duration
+	}{
+		{name: "default", want: 2 * time.Minute},
+		{name: "configured", configured: 45 * time.Second, want: 45 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			storage := t.TempDir()
+			a, err := New(Config{
+				StorageRoot:          storage,
+				DatabasePath:         filepath.Join(storage, "test.db"),
+				PanelDetectorTimeout: test.configured,
+			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			if a.config.PanelDetectorTimeout != test.want {
+				t.Fatalf("PanelDetectorTimeout = %v, want %v", a.config.PanelDetectorTimeout, test.want)
+			}
+		})
+	}
+}
+
 func TestImportDeadlineErrorIncludesPhase(t *testing.T) {
 	got := importDeadlineError("detecting panels on page 47 of 120").Error()
 	want := "Import exceeded the processing time limit while detecting panels on page 47 of 120."

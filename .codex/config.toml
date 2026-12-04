@@ -1,0 +1,5 @@
+# Repository-scoped Codex multi-agent settings. Model, provider, permissions,
+# sandbox, and authentication continue to come from the parent session.
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 6

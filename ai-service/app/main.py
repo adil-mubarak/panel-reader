@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import base64
+import json
+import logging
+import math
+import mimetypes
 import os
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from threading import Lock
@@ -10,6 +16,11 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 ContentType = Literal["comic", "manga", "webtoon"]
+GEMINI_REQUEST_TIMEOUT_SECONDS = 100
+GEMINI_RETRY_WINDOW_SECONDS = 5
+GEMINI_RETRY_DELAY_SECONDS = 0.5
+logger = logging.getLogger("uvicorn.error")
+logger.setLevel(logging.INFO)
 
 
 class DetectionRequest(BaseModel):
@@ -49,6 +60,7 @@ class ModelRuntime:
     def __init__(self) -> None:
         self._model = None
         self._roboflow_client = None
+        self._gemini_client = None
         self._lock = Lock()
 
     @property
@@ -80,6 +92,8 @@ class ModelRuntime:
             return self.detect_roboflow_workflow(image_path, content_type)
         if self.provider == "roboflow_hybrid":
             return self.detect_roboflow_hybrid(image_path, content_type)
+        if self.provider == "gemini":
+            return self.detect_gemini(image_path, content_type)
         if self.provider != "local":
             raise RuntimeError(f"unsupported panel AI provider: {self.provider}")
         return self.detect_local(image_path)
@@ -140,6 +154,151 @@ class ModelRuntime:
             panels=panels,
         )
 
+    def gemini_client(self):
+        if self._gemini_client is not None:
+            return self._gemini_client
+        with self._lock:
+            if self._gemini_client is None:
+                api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+                if not api_key:
+                    raise RuntimeError("GEMINI_API_KEY is not configured")
+                from google import genai
+                from google.genai import types
+
+                self._gemini_client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(
+                        timeout=GEMINI_REQUEST_TIMEOUT_SECONDS * 1000,
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                )
+                logger.info("Gemini client ready")
+        return self._gemini_client
+
+    def detect_gemini(self, image_path: Path, content_type: ContentType = "comic") -> DetectionResponse:
+        from PIL import Image
+
+        with Image.open(image_path) as image:
+            width, height = image.size
+            image_format = (image.format or "").lower()
+        mime_type = {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "heic": "image/heic",
+            "heif": "image/heif",
+        }.get(image_format)
+        if not mime_type:
+            mime_type, _ = mimetypes.guess_type(image_path.name)
+        if mime_type not in {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}:
+            raise RuntimeError("Gemini detector does not support this image format")
+
+        model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+        prompt = (
+            "Detect the distinct comic panel frames on this page. Return only actual panels, "
+            "not speech balloons, individual characters, text, or the whole page. Treat a "
+            "borderless panel as a panel when its scene is visually distinct. Coordinates "
+            "must be [ymin, xmin, ymax, xmax] normalized to integers from 0 to 1000. "
+            "Give each panel a rough confidence from 0 to 1; this is an estimate, not a calibrated probability. "
+            f"The page content type is {content_type}. Return at most 500 panels."
+        )
+        schema = {
+            "type": "object",
+            "properties": {
+                "panels": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "box_2d": {"type": "array", "items": {"type": "integer"}},
+                            "confidence": {"type": "number"},
+                        },
+                        "required": ["box_2d", "confidence"],
+                    },
+                },
+            },
+            "required": ["panels"],
+        }
+        image_data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        logger.info("Gemini inference started model=%s image_base64_chars=%d thinking_level=low", model, len(image_data))
+        inference_started = time.perf_counter()
+        request = {
+            "model": model,
+            "input": [
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image",
+                    "data": image_data,
+                    "mime_type": mime_type,
+                },
+            ],
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": schema},
+            "generation_config": {"thinking_level": "low"},
+            "store": False,
+            "timeout": GEMINI_REQUEST_TIMEOUT_SECONDS,
+            "automatic_continuation": False,
+        }
+        client = self.gemini_client()
+        for attempt in range(2):
+            try:
+                response = client.interactions.create(**request)
+                break
+            except Exception as error:
+                upstream_status = getattr(error, "status_code", None)
+                transient_server_error = (
+                    isinstance(upstream_status, int) and 500 <= upstream_status < 600
+                ) or type(error).__name__ == "InternalServerError"
+                elapsed = time.perf_counter() - inference_started
+                if attempt != 0 or not transient_server_error or elapsed > GEMINI_RETRY_WINDOW_SECONDS:
+                    raise
+                logger.warning(
+                    "Gemini transient server error; retrying model=%s upstream_status=%s error_type=%s",
+                    model,
+                    upstream_status if upstream_status is not None else "unknown",
+                    type(error).__name__,
+                )
+                time.sleep(GEMINI_RETRY_DELAY_SECONDS)
+        logger.info(
+            "Gemini inference completed model=%s duration_ms=%d",
+            model,
+            round((time.perf_counter() - inference_started) * 1000),
+        )
+        try:
+            data = json.loads(response.output_text)
+        except (AttributeError, TypeError, json.JSONDecodeError) as error:
+            raise RuntimeError("Gemini returned invalid panel JSON") from error
+        if not isinstance(data, dict) or not isinstance(data.get("panels"), list) or len(data["panels"]) > 500:
+            raise RuntimeError("Gemini returned invalid panel results")
+
+        panels: list[DetectedPanel] = []
+        for index, item in enumerate(data["panels"]):
+            if not isinstance(item, dict):
+                raise RuntimeError(f"Gemini returned an invalid panel at index {index}")
+            box = item.get("box_2d")
+            confidence = item.get("confidence")
+            if (
+                not isinstance(box, list)
+                or len(box) != 4
+                or any(not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > 1000 for value in box)
+                or not isinstance(confidence, (int, float))
+                or isinstance(confidence, bool)
+                or not math.isfinite(confidence)
+                or not 0 <= confidence <= 1
+            ):
+                raise RuntimeError(f"Gemini returned invalid panel geometry at index {index}")
+            y0, x0, y1, x1 = (value / 1000 for value in box)
+            if x1 <= x0 or y1 <= y0:
+                raise RuntimeError(f"Gemini returned an empty panel box at index {index}")
+            panels.append(
+                DetectedPanel(
+                    confidence=float(confidence),
+                    polygon=[],
+                    boundingBox=BoundingBox(x=x0, y=y0, width=x1 - x0, height=y1 - y0),
+                )
+            )
+        return DetectionResponse(width=width, height=height, modelVersion=f"gemini/{model}", panels=panels)
+
     def roboflow_client(self):
         if self._roboflow_client is not None:
             return self._roboflow_client
@@ -148,12 +307,14 @@ class ModelRuntime:
                 api_key = os.environ.get("ROBOFLOW_API_KEY", "").strip()
                 if not api_key:
                     raise RuntimeError("ROBOFLOW_API_KEY is not configured")
-                from inference_sdk import InferenceHTTPClient
+                from inference_sdk import InferenceConfiguration, InferenceHTTPClient
 
-                self._roboflow_client = InferenceHTTPClient(
+                client = InferenceHTTPClient(
                     api_url=os.environ.get("ROBOFLOW_API_URL", "https://serverless.roboflow.com"),
                     api_key=api_key,
                 )
+                client.configure(InferenceConfiguration(api_key_transport="header"))
+                self._roboflow_client = client
         return self._roboflow_client
 
     def detect_roboflow(self, image_path: Path, content_type: ContentType = "comic") -> DetectionResponse:
@@ -459,6 +620,15 @@ app = FastAPI(title="Panel Reader AI", version="1.0.0")
 
 @app.get("/health")
 def health() -> dict[str, str | bool]:
+    if runtime.provider == "gemini":
+        configured = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+        model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+        return {
+            "status": "ok" if configured else "credentials_missing",
+            "provider": "gemini",
+            "modelConfigured": configured,
+            "modelVersion": f"gemini/{model}",
+        }
     if runtime.provider in {"roboflow", "roboflow_workflow", "roboflow_hybrid"}:
         configured = bool(os.environ.get("ROBOFLOW_API_KEY", "").strip())
         return {
@@ -477,10 +647,99 @@ def health() -> dict[str, str | bool]:
 
 @app.post("/internal/v1/panel-detection", response_model=DetectionResponse)
 def panel_detection(request: DetectionRequest) -> DetectionResponse:
-    path = safe_image_path(request.imagePath)
+    started = time.perf_counter()
+    provider = runtime.provider
+    if provider == "gemini":
+        model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    elif provider == "local":
+        model = os.environ.get("PANEL_MODEL_VERSION", runtime.model_path.stem)
+    elif provider.startswith("roboflow"):
+        model = roboflow_model_id(request.contentType)
+    else:
+        model = provider
+    logger.info("panel detection started provider=%s model=%s duration_ms=0", provider, model)
     try:
-        return runtime.detect(path, request.contentType)
+        path = safe_image_path(request.imagePath)
+        response = runtime.detect(path, request.contentType)
     except RuntimeError as error:
+        logger.error(
+            "panel detection failed provider=%s model=%s duration_ms=%d status_code=503 error_type=%s",
+            provider,
+            model,
+            round((time.perf_counter() - started) * 1000),
+            type(error).__name__,
+        )
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except HTTPException as error:
+        logger.warning(
+            "panel detection failed provider=%s model=%s duration_ms=%d status_code=%d error_type=%s",
+            provider,
+            model,
+            round((time.perf_counter() - started) * 1000),
+            error.status_code,
+            type(error).__name__,
+        )
+        raise
     except Exception as error:
+        upstream_status = getattr(error, "status_code", None)
+        is_gemini_rate_limit = provider == "gemini" and (
+            type(error).__name__ == "RateLimitError" or upstream_status == 429
+        )
+        if is_gemini_rate_limit:
+            logger.warning(
+                "panel detection failed provider=%s model=%s duration_ms=%d status_code=429 error_type=%s",
+                provider,
+                model,
+                round((time.perf_counter() - started) * 1000),
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Gemini API rate limit exceeded; check the project quota and retry later.",
+            ) from error
+        is_gemini_server_error = provider == "gemini" and (
+            (isinstance(upstream_status, int) and 500 <= upstream_status < 600)
+            or type(error).__name__ == "InternalServerError"
+        )
+        if is_gemini_server_error:
+            logger.error(
+                "panel detection failed provider=%s model=%s duration_ms=%d upstream_status=%s error_type=%s",
+                provider,
+                model,
+                round((time.perf_counter() - started) * 1000),
+                upstream_status if upstream_status is not None else "unknown",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini API is temporarily unavailable; retry detection later.",
+            ) from error
+        if provider == "gemini":
+            logger.error(
+                "panel detection failed provider=%s model=%s duration_ms=%d upstream_status=%s error_type=%s",
+                provider,
+                model,
+                round((time.perf_counter() - started) * 1000),
+                upstream_status if upstream_status is not None else "unknown",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini API request failed; check provider configuration and retry.",
+            ) from error
+        logger.error(
+            "panel detection failed provider=%s model=%s duration_ms=%d status_code=422 error_type=%s",
+            provider,
+            model,
+            round((time.perf_counter() - started) * 1000),
+            type(error).__name__,
+        )
         raise HTTPException(status_code=422, detail="panel inference failed") from error
+    logger.info(
+        "panel detection completed provider=%s model=%s duration_ms=%d panel_count=%d",
+        provider,
+        response.modelVersion,
+        round((time.perf_counter() - started) * 1000),
+        len(response.panels),
+    )
+    return response
