@@ -46,7 +46,7 @@ func main() {
 	defer application.Close()
 
 	server := &http.Server{
-		Addr:              envOr("PANEL_READER_ADDR", ":8080"),
+		Addr:              envOr("PANEL_READER_ADDR", "127.0.0.1:8080"),
 		Handler:           application.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       20 * time.Minute,

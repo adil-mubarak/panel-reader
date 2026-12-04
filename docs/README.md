@@ -1,0 +1,64 @@
+# Panel Reader Documentation Index
+
+Use this page to find project guidance and the audit and browser-inference migration records. Phase reports describe the state and evidence available when they were reviewed; the completion report for each phase is the status authority.
+
+## Project and contributor guidance
+
+- [Project overview, setup, and development](../README.md)
+- [Repository engineering rules](../AGENTS.md)
+- [Agent team roles and workflow](./team/AGENT_TEAM.md)
+- [AI service providers and local model setup](../ai-service/README.md)
+
+## Phase 0 — Repository baseline
+
+**Status:** Baseline review approved for Phase 1 planning, subject to the listed decision gates.
+
+1. [Repository audit](./phases/phase-0/REPOSITORY_AUDIT.md)
+2. [Current architecture](./phases/phase-0/CURRENT_ARCHITECTURE.md)
+3. [Current API contracts](./phases/phase-0/CURRENT_API_CONTRACTS.md)
+4. [Current AI pipeline](./phases/phase-0/CURRENT_AI_PIPELINE.md)
+5. [Baseline test report](./phases/phase-0/BASELINE_TEST_REPORT.md)
+6. [Baseline performance report](./phases/phase-0/BASELINE_PERFORMANCE_REPORT.md)
+7. [Security audit](./phases/phase-0/SECURITY_AUDIT.md)
+8. [Migration gap analysis](./phases/phase-0/MIGRATION_GAP_ANALYSIS.md)
+9. [Phase 0 completion report](./phases/phase-0/PHASE_0_COMPLETION_REPORT.md)
+
+## Phase 1 — Browser inference proof of concept
+
+**Status:** Technical runtime-feasibility POC approved. Production reader integration was not approved.
+
+1. [ONNX export report](./phases/phase-1/ONNX_EXPORT_REPORT.md)
+2. [Browser inference POC report](./phases/phase-1/BROWSER_INFERENCE_POC_REPORT.md)
+3. [Image preprocessing specification](./phases/phase-1/IMAGE_PREPROCESSING_SPEC.md)
+4. [Model I/O contract](./phases/phase-1/MODEL_IO_CONTRACT.md)
+5. [Browser compatibility report](./phases/phase-1/BROWSER_COMPATIBILITY_REPORT.md)
+6. [Inference benchmark](./phases/phase-1/INFERENCE_BENCHMARK.md)
+7. [Python/browser comparison](./phases/phase-1/PYTHON_BROWSER_COMPARISON.md)
+8. [POC implementation handoff](../poc/browser-inference/IMPLEMENTATION_HANDOFF.md)
+9. [Phase 1 completion report](./phases/phase-1/PHASE_1_COMPLETION_REPORT.md)
+
+## Phase 2 — Browser inference production integration
+
+**Status:** Implementation is in progress. The system architect approved the provider as reversible and opt-in, but withheld Phase 2 closure and release approval. See the [Phase 2 completion report](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md) first.
+
+### Design and contracts
+
+- [Browser inference implementation](./phases/phase-2/BROWSER_INFERENCE_IMPLEMENTATION.md)
+- [Model manifest specification](./phases/phase-2/MODEL_MANIFEST_SPEC.md)
+- [Frame provenance specification](./phases/phase-2/FRAME_PROVENANCE_SPEC.md)
+- [Updated API documentation](./phases/phase-2/UPDATED_API_DOCUMENTATION.md)
+
+### Verification and risk
+
+- [Frontend tests and synthetic Python/browser parity](./phases/phase-2/FRONTEND_TEST_REPORT.md)
+- [Backend compatibility](./phases/phase-2/BACKEND_COMPATIBILITY_REPORT.md)
+- [Performance measurements](./phases/phase-2/PERFORMANCE_REPORT.md)
+- [Read-only security review](./phases/phase-2/SECURITY_REVIEW.md)
+- [Phase 2 completion report and open gates](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md)
+
+## Other engineering plans and handoffs
+
+- [Auto Detect handoff](./plans/AUTO_DETECT_HANDOFF.md)
+- [Gemini panel detection plan](./plans/GEMINI_PANEL_DETECTION_PLAN.md)
+- [Project improvement plan](./plans/PROJECT_IMPROVEMENT_PLAN.md)
+- [Browser inference POC guide](../poc/browser-inference/README.md)

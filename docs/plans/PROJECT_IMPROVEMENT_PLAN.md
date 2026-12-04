@@ -35,7 +35,7 @@ The Go API is the trusted owner of comic state. The AI service supplies detectio
 
 ### Important current-state facts
 
-- The live database uses `comics`, `pages`, `panels`, and `reading_progress`; startup code creates/evolves columns. The design material in `panel-reader.md` also describes a proposed schema. Treat the implementation and the proposal as distinct until the document is reconciled.
+- The live database uses `comics`, `pages`, `panels`, and `reading_progress`; startup code creates/evolves columns. The design material in [the product vision](../product/PRODUCT_VISION.md) also describes a proposed schema. Treat the implementation and the proposal as distinct until the document is reconciled.
 - `GET /pages` currently returns frame data in both `panels` and `frames`. The client consumes `frames` and has a compatibility fallback to `panels`; removing either field is an API decision.
 - Comic import is asynchronous, but the reviewed path does not persist a job record or recover interrupted work on startup. Filesystem cleanup after comic deletion can fail after database records have been removed.
 - The backend and AI service listen on all interfaces by default in the reviewed configuration, and their APIs do not provide authentication. This deserves a clear local-only boundary or an explicit remote-access design.
@@ -63,7 +63,7 @@ Each item is a proposed workstream. Split work into small changes with focused o
 
 #### 1A. Reconcile current behavior with project documentation
 
-Update the current-vs-proposed sections in `panel-reader.md` and the root/AI READMEs. The document should clearly label proposed API/schema material as design, and provide a concise current inventory based on registered routes and actual JSON/database structures. Include current supported import formats, frame field names and ID types, progress request/response shape, approval/export routes, provider configuration, and verification commands. Clarify that ordinary backend startup and the AI-enabled startup path differ.
+Update the current-vs-proposed sections in [the product vision](../product/PRODUCT_VISION.md) and the root/AI READMEs. The document should clearly label proposed API/schema material as design, and provide a concise current inventory based on registered routes and actual JSON/database structures. Include current supported import formats, frame field names and ID types, progress request/response shape, approval/export routes, provider configuration, and verification commands. Clarify that ordinary backend startup and the AI-enabled startup path differ.
 
 Do not turn this documentation pass into an undocumented API migration. Keep the existing `panels`/`frames` aliases until their compatibility purpose and retirement path are decided.
 

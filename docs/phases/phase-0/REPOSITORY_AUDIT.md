@@ -1,7 +1,7 @@
 # Repository Audit — Phase 0
 
 **Snapshot:** 2026-12-04
-**Status:** Audit completed; see [Phase 0 completion report](PHASE_0_COMPLETION_REPORT.md).
+**Status:** Audit completed; see [Phase 0 completion report](./PHASE_0_COMPLETION_REPORT.md).
 
 ## Scope and repository state
 
@@ -23,7 +23,7 @@ This audit describes the checked-out working tree, including changes that were a
 3. **Browser inference needs an explicit persistence contract.** Reusing frame save would classify the result as a manual correction and leave the stored detection report unchanged. A candidate-ingest endpoint can preserve current detection semantics, but is a backend design change.
 4. **The configured local comic checkpoint is absent.** The `models/` runtime directory has no `comic-panel-seg.pt`. A separate local `yolo11n-seg.pt` is metadata-identified as a pretrained COCO base checkpoint, not a Panel Reader trained model. No ONNX export was present or tested.
 5. **Performance is only partially measured.** The synthetic Go/API baseline is recorded separately. Actual browser reader rendering and ONNX inference have no baseline in this environment.
-6. **Security review found material existing risks.** The backend has no authentication and defaults to a non-loopback bind; large upload temporary-file cleanup and image pixel limits need follow-up. See [security audit](SECURITY_AUDIT.md).
+6. **Security review found material existing risks.** The backend has no authentication and defaults to a non-loopback bind; large upload temporary-file cleanup and image pixel limits need follow-up. See [security audit](./SECURITY_AUDIT.md).
 7. **Image geometry has unverified edge cases.** The audit found no explicit EXIF orientation normalization, and Python polygon simplification may retain only the first 64 vertices for inputs from 65–127 points. Neither edge case was covered by a regression test in the inspected suite.
 
 ## Existing engineering boundaries
@@ -46,7 +46,7 @@ This audit describes the checked-out working tree, including changes that were a
 
 ## Documentation follow-up checklist
 
-- Reconcile `panel-reader.md` with current support: CBR is implemented, while publishing states and service boundaries described there are proposals rather than registered functionality.
+- Reconcile [the product vision](../../product/PRODUCT_VISION.md) with current support: CBR is implemented, while publishing states and service boundaries described there are proposals rather than registered functionality.
 - Clarify startup schema evolution: current Go startup creates tables, inspects columns, adds missing columns, and backfills frame data; it is not an ordered versioned migration runner.
 - Add the Python test command to README verification guidance; CI runs Go, frontend, and Python checks.
 - Explain that Compose defaults to `roboflow_hybrid`, while the AI README examples describe plain Roboflow.
