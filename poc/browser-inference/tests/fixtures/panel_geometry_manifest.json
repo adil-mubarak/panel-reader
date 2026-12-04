@@ -1,0 +1,233 @@
+{
+  "coordinate_contract": {
+    "box_fields": [
+      "x",
+      "y",
+      "width",
+      "height"
+    ],
+    "golden_comparison_tolerance": 1e-09,
+    "origin": "top-left",
+    "polygon_points": "ordered normalized {x,y} vertices; empty list means rectangle",
+    "units": "normalized page coordinates in [0,1]"
+  },
+  "fixtures": [
+    {
+      "content_type": "comic",
+      "coordinate_space": "normalized [0,1], origin at top-left",
+      "height": 1500,
+      "input": "western_ltr_six_panels.png",
+      "name": "western_ltr_six_panels",
+      "panels": [
+        {
+          "bounding_box": {
+            "height": 0.43333333333333335,
+            "width": 0.28,
+            "x": 0.04,
+            "y": 0.02666666666666667
+          },
+          "order": 1,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.43333333333333335,
+            "width": 0.29,
+            "x": 0.35,
+            "y": 0.02666666666666667
+          },
+          "order": 2,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.43333333333333335,
+            "width": 0.3,
+            "x": 0.66,
+            "y": 0.02666666666666667
+          },
+          "order": 3,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.49333333333333335,
+            "width": 0.28,
+            "x": 0.04,
+            "y": 0.48
+          },
+          "order": 4,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.49333333333333335,
+            "width": 0.29,
+            "x": 0.35,
+            "y": 0.48
+          },
+          "order": 5,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.49333333333333335,
+            "width": 0.3,
+            "x": 0.66,
+            "y": 0.48
+          },
+          "order": 6,
+          "polygon": []
+        }
+      ],
+      "reading_direction": "ltr",
+      "width": 1000
+    },
+    {
+      "content_type": "manga",
+      "coordinate_space": "normalized [0,1], origin at top-left",
+      "height": 1500,
+      "input": "manga_rtl_four_panels.png",
+      "name": "manga_rtl_four_panels",
+      "panels": [
+        {
+          "bounding_box": {
+            "height": 0.4666666666666667,
+            "width": 0.46,
+            "x": 0.5,
+            "y": 0.02666666666666667
+          },
+          "order": 1,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.4666666666666667,
+            "width": 0.44,
+            "x": 0.04,
+            "y": 0.02666666666666667
+          },
+          "order": 2,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.4666666666666667,
+            "width": 0.46,
+            "x": 0.5,
+            "y": 0.5066666666666667
+          },
+          "order": 3,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.4666666666666667,
+            "width": 0.44,
+            "x": 0.04,
+            "y": 0.5066666666666667
+          },
+          "order": 4,
+          "polygon": []
+        }
+      ],
+      "reading_direction": "rtl",
+      "width": 1000
+    },
+    {
+      "content_type": "comic",
+      "coordinate_space": "normalized [0,1], origin at top-left",
+      "height": 4000,
+      "input": "webtoon_vertical_three_panels.png",
+      "name": "webtoon_vertical_three_panels",
+      "panels": [
+        {
+          "bounding_box": {
+            "height": 0.3,
+            "width": 0.9166666666666666,
+            "x": 0.041666666666666664,
+            "y": 0.0075
+          },
+          "order": 1,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.3125,
+            "width": 0.9166666666666666,
+            "x": 0.041666666666666664,
+            "y": 0.34375
+          },
+          "order": 2,
+          "polygon": []
+        },
+        {
+          "bounding_box": {
+            "height": 0.305,
+            "width": 0.9166666666666666,
+            "x": 0.041666666666666664,
+            "y": 0.6875
+          },
+          "order": 3,
+          "polygon": []
+        }
+      ],
+      "reading_direction": "vertical",
+      "width": 720
+    },
+    {
+      "content_type": "comic",
+      "coordinate_space": "normalized [0,1], origin at top-left",
+      "height": 1000,
+      "input": "polygon_page_edge_concave.png",
+      "name": "polygon_page_edge_concave",
+      "panels": [
+        {
+          "bounding_box": {
+            "height": 0.9,
+            "width": 0.85,
+            "x": 0.0,
+            "y": 0.1
+          },
+          "order": 1,
+          "polygon": [
+            {
+              "x": 0.0,
+              "y": 0.1
+            },
+            {
+              "x": 0.85,
+              "y": 0.1
+            },
+            {
+              "x": 0.85,
+              "y": 0.35
+            },
+            {
+              "x": 0.4,
+              "y": 0.35
+            },
+            {
+              "x": 0.4,
+              "y": 1.0
+            },
+            {
+              "x": 0.0,
+              "y": 1.0
+            }
+          ]
+        }
+      ],
+      "reading_direction": "ltr",
+      "width": 1000
+    }
+  ],
+  "provenance": {
+    "description": "Generated abstract grayscale shapes with known panel geometry; not real comic pages or model-accuracy samples.",
+    "determinism": "Fixed dimensions and coordinates; patterns are coordinate-derived; no random seed or external assets.",
+    "generator": "poc/browser-inference/fixtures/generate_fixtures.py",
+    "kind": "synthetic_geometry_fixture",
+    "rights": "No third-party pages, characters, lettering, or image assets are included."
+  },
+  "schema_version": 1
+}

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#171411" />
+    <title>Panel Reader · Browser inference POC</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="page-header">
+        <p class="eyebrow">Isolated experiment · no production API</p>
+        <h1>Browser inference POC</h1>
+        <p class="intro">Choose a local image and the pinned generic COCO YOLO11-seg ONNX artifact. The model stays in memory; its SHA-256 is checked before the runtime opens a session.</p>
+      </header>
+
+      <section class="panel-grid" aria-label="Local inputs">
+        <article class="card">
+          <h2>1. Page image</h2>
+          <label class="file-control" for="image-file">Choose a local image</label>
+          <input id="image-file" type="file" accept="image/*" />
+          <p id="image-status" class="muted">No image selected. Local limits: 80 MiB, 12,000 pixels per side, 25 megapixels total. Images are not uploaded.</p>
+          <div class="image-preview" id="image-preview-wrap" hidden>
+            <img id="image-preview" alt="Selected local page preview" />
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>2. ONNX model</h2>
+          <label class="file-control" for="model-file">Choose a local ONNX artifact</label>
+          <input id="model-file" type="file" accept=".onnx,application/onnx,application/octet-stream" />
+          <label class="field-label" for="expected-sha256">Expected SHA-256</label>
+          <input id="expected-sha256" class="hash-input" type="text" autocomplete="off" spellcheck="false" readonly aria-describedby="hash-help" />
+          <p id="hash-help" class="muted">Pinned to the approved export contract. SHA-256 verifies byte integrity; it does not establish artifact provenance. Model file limit: 256 MiB.</p>
+          <button id="load-model" class="primary-button" type="button" disabled>Verify and load model</button>
+          <p id="model-status" class="status" role="status" aria-live="polite">Select a model and provide its expected SHA-256.</p>
+        </article>
+      </section>
+
+      <section class="card runtime-card" aria-labelledby="runtime-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Runtime</p>
+            <h2 id="runtime-title">Provider status</h2>
+          </div>
+          <span id="provider-badge" class="badge">Not loaded</span>
+        </div>
+        <dl class="runtime-details">
+          <div><dt>WebGPU API</dt><dd id="webgpu-status">Checking…</dd></div>
+          <div><dt>Session provider</dt><dd id="session-provider">—</dd></div>
+          <div><dt>Fallback</dt><dd id="fallback-status">—</dd></div>
+          <div><dt>Model digest</dt><dd id="model-digest" class="mono">—</dd></div>
+        </dl>
+        <p class="muted provider-note">Provider status reports the execution provider used to create the session. ONNX Runtime may place unsupported operators on another backend; operator-level placement is not inferred here.</p>
+      </section>
+
+      <section class="card inference-card" aria-labelledby="inference-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Contract gated</p>
+            <h2 id="inference-title">Image inference</h2>
+          </div>
+          <button id="run-inference" class="primary-button" type="button" disabled>Run inference</button>
+        </div>
+        <p id="inference-status" class="status" role="status" aria-live="polite">Load a verified ONNX session and choose an image to enable this action.</p>
+        <pre id="raw-output" class="metadata-output">No inference has run.</pre>
+        <div class="results-box">
+          <h3>Generic COCO segmentation results</h3>
+          <pre id="structured-results" class="metadata-output">No structured detections available.</pre>
+        </div>
+      </section>
+
+      <section class="card metadata-card" aria-labelledby="metadata-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Inspection only</p>
+            <h2 id="metadata-title">ONNX tensor metadata</h2>
+          </div>
+        </div>
+        <div class="metadata-grid">
+          <div>
+            <h3>Inputs</h3>
+            <pre id="input-metadata" class="metadata-output">Load a verified model to inspect its inputs.</pre>
+          </div>
+          <div>
+            <h3>Outputs</h3>
+            <pre id="output-metadata" class="metadata-output">Load a verified model to inspect its outputs.</pre>
+          </div>
+        </div>
+        <p class="notice"><strong>Model-specific generic COCO segmentation.</strong> Input names, output shapes, class map, preprocessing, and decoder are pinned to the verified export SHA. Results are generic COCO objects, never panel detections. If a run returns no detections, it does not empirically validate the mask decoding path; nonempty results still require comparison with Ultralytics before claiming parity.</p>
+      </section>
+
+      <footer>Standalone app at <code>poc/browser-inference</code>. No production Auto Detect, API, or storage path is used.</footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
