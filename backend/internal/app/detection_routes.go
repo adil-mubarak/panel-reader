@@ -54,7 +54,22 @@ func (a *App) detectPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report := buildDetectionReport(frames)
+	if strings.TrimSpace(a.config.PanelDetectorURL) != "" && isPureStructuralFallback(frames) {
+		report.Warnings = append(report.Warnings, "ai_unavailable_structural_fallback")
+	}
 	writeJSON(w, http.StatusOK, framesResponse{Revision: revision, Frames: frames, ReviewStatus: reviewStatusForReport(report), DetectionReport: report})
+}
+
+func isPureStructuralFallback(frames []Panel) bool {
+	if len(frames) == 0 {
+		return false
+	}
+	for _, frame := range frames {
+		if frame.ModelVersion != "structural/v1" {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) detectComic(w http.ResponseWriter, r *http.Request) {

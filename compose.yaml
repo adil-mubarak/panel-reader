@@ -4,7 +4,7 @@ services:
       context: ./ai-service
     user: "${PANEL_AI_UID:-1000}:${PANEL_AI_GID:-1000}"
     ports:
-      - "8090:8090"
+      - "127.0.0.1:8090:8090"
     environment:
       PANEL_AI_PROVIDER: ${PANEL_AI_PROVIDER:-roboflow_hybrid}
       PANEL_MODEL_PATH: /models/comic-panel-seg.pt
@@ -30,6 +30,8 @@ services:
       ROBOFLOW_MANGA_WORKFLOW_CLASSES: ${ROBOFLOW_MANGA_WORKFLOW_CLASSES:-Panels}
       ROBOFLOW_WEBTOON_WORKFLOW_CLASSES: ${ROBOFLOW_WEBTOON_WORKFLOW_CLASSES:-Panels}
       ROBOFLOW_MASK_MATCH_IOU: ${ROBOFLOW_MASK_MATCH_IOU:-0.30}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-4-hydrogen}
     volumes:
       - ./storage:/data:ro
       - ./models:/models:ro

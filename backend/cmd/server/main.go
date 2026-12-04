@@ -19,7 +19,7 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	storageRoot := envOr("PANEL_READER_STORAGE", "../storage")
 	databasePath := envOr("PANEL_READER_DATABASE", filepath.Join(storageRoot, "panel-reader.db"))
-	detectorTimeout := envDuration("PANEL_READER_AI_TIMEOUT", 30*time.Second, logger)
+	detectorTimeout := envDuration("PANEL_READER_AI_TIMEOUT", 2*time.Minute, logger)
 	importTimeout := envDuration("PANEL_READER_IMPORT_TIMEOUT", 2*time.Hour, logger)
 
 	application, err := app.New(app.Config{
