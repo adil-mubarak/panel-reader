@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,53 @@ import (
 	"github.com/nwaples/rardecode/v2"
 )
 
+// errPDFRendererUnavailable is reported when pdftocairo or pdfinfo is missing;
+// both are required so page sizes can be checked before rendering.
 var errPDFRendererUnavailable = errors.New("PDF renderer unavailable")
+
+const (
+	// maxPagePixels and maxPageSide bound decoded page size so a small, highly
+	// compressible image cannot exhaust memory in the reader or server detection.
+	// 60 MP matches the browser inference limit; 65,535 is the JPEG side limit.
+	maxPagePixels = 60_000_000
+	maxPageSide   = 65_535
+	pdfRenderDPI  = 160
+)
+
+// errPageTooLarge matches (errors.Is) every page-dimension rejection so callers
+// can report it as a client error rather than an internal failure.
+var errPageTooLarge = errors.New("page image exceeds the size limits")
+
+type pageDimensionsError struct{ message string }
+
+func (e pageDimensionsError) Error() string        { return e.message }
+func (e pageDimensionsError) Is(target error) bool { return target == errPageTooLarge }
+
+// checkPageDimensions rejects page images that are empty or exceed the page limits.
+func checkPageDimensions(original string, width, height int) error {
+	if width <= 0 || height <= 0 {
+		return pageDimensionsError{fmt.Sprintf("%s has invalid image dimensions", original)}
+	}
+	if width > maxPageSide || height > maxPageSide || int64(width)*int64(height) > maxPagePixels {
+		return pageDimensionsError{fmt.Sprintf("%s is too large (%d x %d pixels); pages are limited to %d megapixels and %d pixels per side", original, width, height, maxPagePixels/1_000_000, maxPageSide)}
+	}
+	return nil
+}
+
+// checkPageFileDimensions reads only the image header of a stored page and
+// applies the page limits before any decoder or external detector sees it.
+func checkPageFileDimensions(path, original string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	config, _, err := image.DecodeConfig(file)
+	if err != nil {
+		return err
+	}
+	return checkPageDimensions(original, config.Width, config.Height)
+}
 
 type progressFunc func(int, string)
 
@@ -126,6 +173,10 @@ func (a *App) renderPDF(ctx context.Context, pdfPath, destination, comicID strin
 	if err != nil {
 		return nil, errPDFRendererUnavailable
 	}
+	pdfinfo, err := exec.LookPath("pdfinfo")
+	if err != nil {
+		return nil, errPDFRendererUnavailable
+	}
 	file, err := os.Open(pdfPath)
 	if err != nil {
 		return nil, errors.New("The PDF could not be opened.")
@@ -142,23 +193,32 @@ func (a *App) renderPDF(ctx context.Context, pdfPath, destination, comicID strin
 	renderCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	prefix := filepath.Join(destination, "rendered")
-	pageCount := pdfPageCount(renderCtx, pdfPath)
+	// pdfinfo must report the page count and every page size before anything is
+	// rendered; if it cannot, the import fails closed.
+	pageCount, sizes, infoErr := pdfPageInfo(renderCtx, pdfinfo, pdfPath, a.config.MaxEntries)
+	if errors.Is(renderCtx.Err(), context.DeadlineExceeded) {
+		return nil, errors.New("PDF rendering exceeded the processing time limit.")
+	}
+	if errors.Is(infoErr, errPDFTooManyPages) {
+		return nil, errors.New("The PDF contains too many pages.")
+	}
+	if infoErr != nil {
+		a.logger.Warn("PDF inspection failed", "error", infoErr)
+		return nil, errors.New("The PDF is malformed, encrypted, or could not be inspected.")
+	}
+	if err := pdfPageSizesError(sizes); err != nil {
+		return nil, err
+	}
 	var output []byte
-	if pageCount > 0 && pageCount <= a.config.MaxEntries {
-		for page := 1; page <= pageCount; page++ {
-			progress(5+80*(page-1)/pageCount, fmt.Sprintf("rendering page %d of %d", page, pageCount))
-			command := exec.CommandContext(renderCtx, renderer, "-jpeg", "-singlefile", "-f", strconv.Itoa(page), "-l", strconv.Itoa(page), "-jpegopt", "quality=90", "-r", "160", pdfPath, fmt.Sprintf("%s-%d", prefix, page))
-			pageOutput, commandErr := command.CombinedOutput()
-			output = append(output, pageOutput...)
-			if commandErr != nil {
-				err = commandErr
-				break
-			}
+	for page := 1; page <= pageCount; page++ {
+		progress(5+80*(page-1)/pageCount, fmt.Sprintf("rendering page %d of %d", page, pageCount))
+		command := exec.CommandContext(renderCtx, renderer, "-jpeg", "-singlefile", "-f", strconv.Itoa(page), "-l", strconv.Itoa(page), "-jpegopt", "quality=90", "-r", strconv.Itoa(pdfRenderDPI), pdfPath, fmt.Sprintf("%s-%d", prefix, page))
+		pageOutput, commandErr := command.CombinedOutput()
+		output = append(output, pageOutput...)
+		if commandErr != nil {
+			err = commandErr
+			break
 		}
-	} else {
-		progress(10, "rendering PDF")
-		command := exec.CommandContext(renderCtx, renderer, "-jpeg", "-jpegopt", "quality=90", "-r", "160", pdfPath, prefix)
-		output, err = command.CombinedOutput()
 	}
 	if errors.Is(renderCtx.Err(), context.DeadlineExceeded) {
 		return nil, errors.New("PDF rendering exceeded the processing time limit.")
@@ -201,22 +261,63 @@ func (a *App) renderPDF(ctx context.Context, pdfPath, destination, comicID strin
 	return pages, nil
 }
 
-func pdfPageCount(ctx context.Context, path string) int {
-	pdfinfo, err := exec.LookPath("pdfinfo")
-	if err != nil {
-		return 0
-	}
+var errPDFTooManyPages = errors.New("PDF page count exceeds the limit")
+
+// pdfPageInfo runs pdfinfo once for the page count and, when it is within
+// maxPages, again for every page size.
+func pdfPageInfo(ctx context.Context, pdfinfo, path string, maxPages int) (int, string, error) {
 	output, err := exec.CommandContext(ctx, pdfinfo, path).Output()
 	if err != nil {
-		return 0
+		return 0, "", fmt.Errorf("pdfinfo: %w", err)
 	}
+	pageCount := 0
 	for _, line := range strings.Split(string(output), "\n") {
 		if key, value, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "Pages") {
-			pages, _ := strconv.Atoi(strings.TrimSpace(value))
-			return pages
+			pageCount, _ = strconv.Atoi(strings.TrimSpace(value))
 		}
 	}
-	return 0
+	if pageCount <= 0 {
+		return 0, "", errors.New("pdfinfo did not report a page count")
+	}
+	if pageCount > maxPages {
+		return 0, "", errPDFTooManyPages
+	}
+	sizes, err := exec.CommandContext(ctx, pdfinfo, "-f", "1", "-l", strconv.Itoa(pageCount), path).Output()
+	if err != nil {
+		return 0, "", fmt.Errorf("pdfinfo page sizes: %w", err)
+	}
+	if reported := pdfReportedPageSizes(string(sizes)); reported != pageCount {
+		return 0, "", fmt.Errorf("pdfinfo reported %d page sizes for %d pages", reported, pageCount)
+	}
+	return pageCount, string(sizes), nil
+}
+
+func pdfReportedPageSizes(pdfinfoOutput string) int {
+	count := 0
+	for _, line := range strings.Split(pdfinfoOutput, "\n") {
+		var page int
+		var width, height float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "Page %d size: %g x %g pts", &page, &width, &height); err == nil {
+			count++
+		}
+	}
+	return count
+}
+
+func pdfPageSizesError(pdfinfoOutput string) error {
+	for _, line := range strings.Split(pdfinfoOutput, "\n") {
+		var page int
+		var widthPoints, heightPoints float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "Page %d size: %g x %g pts", &page, &widthPoints, &heightPoints); err != nil {
+			continue
+		}
+		width := int(math.Ceil(widthPoints * pdfRenderDPI / 72))
+		height := int(math.Ceil(heightPoints * pdfRenderDPI / 72))
+		if err := checkPageDimensions(fmt.Sprintf("PDF page %d", page), width, height); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func copyLimitedFile(path string, source io.Reader, limit int64) (int64, error) {
@@ -247,6 +348,9 @@ func inspectPage(path, original string, number int, storedPath string) (extracte
 	file.Close()
 	if decodeErr != nil {
 		return extractedPage{}, fmt.Errorf("%s is not a valid image", original)
+	}
+	if err := checkPageDimensions(original, config.Width, config.Height); err != nil {
+		return extractedPage{}, err
 	}
 	mediaType := map[string]string{"jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif"}[format]
 	if mediaType == "" {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -49,6 +50,10 @@ func (a *App) detectPage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "manual_frames", "Page contains manual or manually edited frames; use reset=true to replace them.")
 		return
 	}
+	if errors.Is(err, errPageTooLarge) {
+		writeError(w, http.StatusUnprocessableEntity, "page_too_large", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "detection_error", "Could not detect panels.")
 		return
@@ -74,7 +79,7 @@ func isPureStructuralFallback(frames []Panel) bool {
 
 func (a *App) detectComic(w http.ResponseWriter, r *http.Request) {
 	id, reset := chi.URLParam(r, "comicID"), queryReset(r)
-	rows, err := a.db.QueryContext(r.Context(), `SELECT p.id,p.number,p.image_path,p.revision,c.reading_direction,c.content_type FROM pages p JOIN comics c ON c.id=p.comic_id WHERE p.comic_id=? ORDER BY p.number`, id)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT p.id,p.number,p.image_path,p.revision,p.width,p.height,c.reading_direction,c.content_type FROM pages p JOIN comics c ON c.id=p.comic_id WHERE p.comic_id=? ORDER BY p.number`, id)
 	if err != nil {
 		writeError(w, 500, "database_error", "Could not load pages.")
 		return
@@ -82,6 +87,7 @@ func (a *App) detectComic(w http.ResponseWriter, r *http.Request) {
 	type info struct {
 		id               int64
 		number, revision int
+		width, height    int
 		path             string
 		direction        string
 		contentType      string
@@ -89,7 +95,7 @@ func (a *App) detectComic(w http.ResponseWriter, r *http.Request) {
 	var pages []info
 	for rows.Next() {
 		var p info
-		err = rows.Scan(&p.id, &p.number, &p.path, &p.revision, &p.direction, &p.contentType)
+		err = rows.Scan(&p.id, &p.number, &p.path, &p.revision, &p.width, &p.height, &p.direction, &p.contentType)
 		pages = append(pages, p)
 	}
 	err = errors.Join(err, rows.Err(), rows.Close())
@@ -100,6 +106,23 @@ func (a *App) detectComic(w http.ResponseWriter, r *http.Request) {
 	if len(pages) == 0 {
 		if _, comicErr := a.comic(r.Context(), id); errors.Is(comicErr, sql.ErrNoRows) {
 			writeError(w, 404, "not_found", "Comic not found.")
+			return
+		}
+	}
+	// Reject the whole request before detecting anything if any page exceeds the
+	// page limits, judged by both its stored size and its file header (the stored
+	// size may predate a file change), so no page is re-detected before the
+	// rejection. Path and decode errors are left to the detection loop below.
+	for _, p := range pages {
+		label := fmt.Sprintf("Page %d", p.number)
+		err := checkPageDimensions(label, p.width, p.height)
+		if !errors.Is(err, errPageTooLarge) {
+			if path, pathErr := a.safeStoredPath(p.path); pathErr == nil {
+				err = checkPageFileDimensions(path, label)
+			}
+		}
+		if errors.Is(err, errPageTooLarge) {
+			writeError(w, http.StatusUnprocessableEntity, "page_too_large", err.Error())
 			return
 		}
 	}
@@ -117,6 +140,10 @@ func (a *App) detectComic(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(detectionErr, errManualFrames) {
 			response.Skipped = append(response.Skipped, p.number)
 			continue
+		}
+		if errors.Is(detectionErr, errPageTooLarge) {
+			writeError(w, http.StatusUnprocessableEntity, "page_too_large", detectionErr.Error())
+			return
 		}
 		if detectionErr != nil {
 			writeError(w, 500, "detection_error", "Could not detect panels on every page.")

@@ -100,6 +100,12 @@ h1 em { color: #d69a62; }
 .editor-tools strong { display: block; font-family: "DM Serif Display", serif; font-size: 1.75rem; font-weight: 400; line-height: 1.02; margin-top: .35rem; }
 .tool-kicker { color: #d69a62; font-size: .65rem; letter-spacing: .15em; text-transform: uppercase; }
 .editor-tools p { color: #918980; font-size: .78rem; line-height: 1.5; margin: 0; }
+.provider-settings { display: flex; flex-direction: column; gap: .45rem; }
+.provider-settings small { color: #b3aaa0; font-size: .74rem; line-height: 1.45; }
+.editor-tools .provider-credit { font-size: .72rem; }
+.provider-credit a { color: #e7c9a0; text-decoration: underline; text-underline-offset: 2px; }
+.provider-credit a:focus-visible { outline: 2px solid #e7c9a0; outline-offset: 2px; border-radius: 2px; }
+.provider-credit code { font-size: .68rem; }
 .editor-actions { display: grid; flex: 0 0 auto; gap: .4rem; grid-template-columns: 1fr 1fr 1fr; }
 .editor-actions button, .editor-commit button { background: #28231e; border: 1px solid #403932; cursor: pointer; font-size: .75rem; min-height: 2.45rem; padding: .5rem .35rem; }
 .editor-actions button:disabled { cursor: default; opacity: .35; }

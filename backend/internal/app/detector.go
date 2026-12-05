@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -34,8 +35,18 @@ func detectPanelsFile(ctx context.Context, path string) ([]Panel, error) {
 }
 
 // detectPanels intentionally uses only the standard image decoders registered by app.go.
+// The header is checked against the page limits before the full decode so an
+// oversized stored image cannot force a large allocation.
 func detectPanels(ctx context.Context, r io.Reader) ([]Panel, error) {
-	img, _, err := image.Decode(r)
+	var header bytes.Buffer
+	config, _, err := image.DecodeConfig(io.TeeReader(r, &header))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPageDimensions("page image", config.Width, config.Height); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(io.MultiReader(&header, r))
 	if err != nil {
 		return nil, err
 	}

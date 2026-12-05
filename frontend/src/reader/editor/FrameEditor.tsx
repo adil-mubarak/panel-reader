@@ -1,6 +1,9 @@
 import { PointerEvent, useEffect, useRef, useState } from "react";
 import { FocusFrame, defaultFrame, frameBounds } from "../engine/camera";
 import { FrameOverlay } from "../debug/FrameOverlay";
+import { FrameRevisionConflictError } from "../frames-api";
+import { approximateDownloadSize } from "../inference/model-store";
+import { newRectanglePlacement } from "./frame-placement";
 
 interface DragState {
   index: number;
@@ -21,7 +24,7 @@ interface DetectionReport {
   recoveredPanelCount?: number;
 }
 
-export function FrameEditor({ image, initialFrames, reviewStatus, detectionReport, contentType, detectionProvider, localInferenceAvailable, localInferenceStatus, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel }: {
+export function FrameEditor({ image, initialFrames, reviewStatus, detectionReport, contentType, detectionProvider, localInferenceAvailable, localInferenceStatus, localModelSizeBytes, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel }: {
   image: string;
   initialFrames: FocusFrame[];
   reviewStatus: string;
@@ -30,6 +33,7 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   detectionProvider: "server" | "browser";
   localInferenceAvailable: boolean;
   localInferenceStatus: string;
+  localModelSizeBytes?: number;
   onDetectionProviderChange: (provider: "server" | "browser") => void;
   onSave: (frames: FocusFrame[]) => Promise<void>;
   onDetect: (reset: boolean, signal: AbortSignal, onProgress: (message: string) => void, onCommitStart: () => void) => Promise<FocusFrame[]>;
@@ -92,6 +96,21 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
     setDirty(true);
   }
 
+  /** Replaces stale local frames with the server's latest revision after a conflict; Undo restores the previous frames. */
+  function reloadAfterConflict(cause: unknown): boolean {
+    if (!(cause instanceof FrameRevisionConflictError) || !cause.latest) return false;
+    const latest = cause.latest.frames.map((frame) => ({ ...frame, polygon: frame.polygon.map((point) => ({ ...point })) }));
+    setUndo((history) => [...history.slice(-29), framesRef.current.map((frame) => ({ ...frame, polygon: frame.polygon.map((point) => ({ ...point })) }))]);
+    setRedo([]);
+    setFrames(latest);
+    framesRef.current = latest;
+    setSelected(0);
+    setSelectedFrames(new Set([0]));
+    setDirty(false);
+    setError(`${cause.message} Use Undo to restore the frames you had before reloading.`);
+    return true;
+  }
+
   function startDrag(event: PointerEvent, mode: DragState["mode"], pointIndex?: number) {
     if (detectingRef.current || !frames[selected]) return;
     const bounds = event.currentTarget.closest(".editor-canvas")!.getBoundingClientRect();
@@ -145,8 +164,7 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   }
 
   function addFrame() {
-    const offset = (frames.length % 5) * 0.035;
-    commit((current) => [...current, defaultFrame(current.length + 1, { x: 0.1 + offset, y: 0.1 + offset })]);
+    commit((current) => [...current, defaultFrame(current.length + 1, newRectanglePlacement(current.length))]);
     setSelected(frames.length);
     setSelectedFrames(new Set([frames.length]));
   }
@@ -270,7 +288,7 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
       setDirty(false);
       return true;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save frames.");
+      if (!reloadAfterConflict(cause)) setError(cause instanceof Error ? cause.message : "Could not save frames.");
       return false;
     } finally {
       savingRef.current = false;
@@ -351,7 +369,9 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
       setDirty(false);
       setDetectionSummary(lastProgress || "Detection complete.");
     } catch (cause) {
-      if (!(cause instanceof Error && cause.name === "AbortError")) setError(cause instanceof Error ? cause.message : "Could not detect panels.");
+      if (cause instanceof Error && cause.name === "AbortError") return;
+      if (mountedRef.current && reloadAfterConflict(cause)) return;
+      setError(cause instanceof Error ? cause.message : "Could not detect panels.");
     } finally {
       if (detectionAbortRef.current === controller) detectionAbortRef.current = null;
       detectingRef.current = false;
@@ -388,13 +408,24 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
       <aside className="editor-tools">
         <div><span className="tool-kicker">Frame editor</span><strong>Correct the reading path</strong></div>
         <p>Choose a frame, then drag its center to move it or its corner to resize it. Changes auto-save after you finish editing.</p>
-        {contentType === "manga" && <label>Auto detect provider
-          <select aria-label="Auto detect provider" value={detectionProvider} disabled={detecting || saving} onChange={(event) => onDetectionProviderChange(event.target.value as "server" | "browser")}>
-            <option value="server">Server detection (default)</option>
-            <option value="browser" disabled={!localInferenceAvailable}>On-device Manga model</option>
-          </select>
-          <small>{localInferenceAvailable ? "Runs locally; no server/cloud fallback on error." : localInferenceStatus}</small>
-        </label>}
+        {contentType === "manga" && <div className="provider-settings">
+          <label>Auto detect provider
+            <select aria-label="Auto detect provider" aria-describedby="provider-help provider-credit" value={detectionProvider} disabled={detecting || saving} onChange={(event) => onDetectionProviderChange(event.target.value as "server" | "browser")}>
+              <option value="server">Server detection (default)</option>
+              <option value="browser" disabled={!localInferenceAvailable}>On-device Manga model</option>
+            </select>
+          </label>
+          <small id="provider-help">
+            {localInferenceAvailable
+              ? `On-device detection downloads the model once (${approximateDownloadSize(localModelSizeBytes ?? 120_592_688)}) and keeps it in this browser's storage. It runs locally; there is no server/cloud fallback on error.`
+              : localInferenceStatus}
+          </small>
+          <p className="provider-credit" id="provider-credit">
+            Panel detection by <a href="https://huggingface.co/forkger/manga-panel-rfdetr" target="_blank" rel="noopener noreferrer">Manga Panel Detector (forkger)</a>, trained on <a href="http://www.manga109.org/" target="_blank" rel="noopener noreferrer">Manga109-s</a>.
+            {" "}Fine-tuned from <a href="https://github.com/roboflow/rf-detr" target="_blank" rel="noopener noreferrer">RF-DETR</a> (Roboflow, Apache-2.0).
+            {" "}Model <a href="/models/LICENSE" target="_blank" rel="noopener">license</a> and <a href="/models/NOTICE" target="_blank" rel="noopener">notice</a>; full credits in <a href="/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">third-party notices</a>.
+          </p>
+        </div>}
         <div className="editor-actions" style={{ pointerEvents: detecting ? "none" : undefined }}>
           <button className="detect-action" disabled={detecting || saving} onClick={() => void detect()}>{detecting ? committingDetection ? "Submitting candidates…" : "Detecting..." : "Auto detect"}</button>
           {detecting && !committingDetection && <button onClick={cancelDetection} style={{ pointerEvents: "auto" }}>Cancel detection</button>}

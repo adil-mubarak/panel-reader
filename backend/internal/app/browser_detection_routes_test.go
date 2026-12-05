@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,7 +41,7 @@ func TestSubmitBrowserDetectionPersistsAllowlistedMangaCandidates(t *testing.T) 
 		t.Fatalf("detection report = %#v", result.DetectionReport)
 	}
 	reloaded := httptest.NewRecorder()
-	a.Handler().ServeHTTP(reloaded, httptest.NewRequest(http.MethodGet, "/api/v1/comics/browser-test/pages", nil))
+	a.Handler().ServeHTTP(reloaded, newLocalRequest(http.MethodGet, "/api/v1/comics/browser-test/pages", nil))
 	if reloaded.Code != http.StatusOK {
 		t.Fatalf("reload pages status = %d, body = %s", reloaded.Code, reloaded.Body.String())
 	}
@@ -177,7 +178,7 @@ func TestSubmitBrowserDetectionRejectsNonFiniteJSONNumber(t *testing.T) {
 	a := newBrowserDetectionTestApp(t, "manga", "ltr")
 	body := `{"revision":0,"imageWidth":800,"imageHeight":1200,"coordinateSpace":"normalized_page","modelId":"forkger/manga-panel-rfdetr","modelRevision":"0f3e11d","modelSha256":"38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29","candidates":[{"x":1e999,"y":0,"width":0.5,"height":0.5,"confidence":0.9}]}`
 	response := httptest.NewRecorder()
-	a.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/comics/browser-test/pages/1/browser-detection", strings.NewReader(body)))
+	a.Handler().ServeHTTP(response, newLocalRequest(http.MethodPost, "/api/v1/comics/browser-test/pages/1/browser-detection", strings.NewReader(body)))
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
@@ -273,6 +274,15 @@ func newBrowserDetectionTestApp(t *testing.T, contentType, direction string) *Ap
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = a.Close() })
+	// The route reads the stored file's header (orientation, color model), so
+	// back the page with a header-only PNG of the stored size.
+	imagePath := filepath.Join(storage, "comics", "browser-test", "pages", "0001.png")
+	if err := os.MkdirAll(filepath.Dir(imagePath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(imagePath, headerOnlyPNG(800, 1200), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := a.db.Exec(`INSERT INTO comics(id,title,status,page_count,created_at,content_type,reading_direction) VALUES('browser-test','Test','ready',1,?,?,?); INSERT INTO pages(comic_id,number,image_path,width,height,media_type) VALUES('browser-test',1,'comics/browser-test/pages/0001.png',800,1200,'image/png')`, now, contentType, direction); err != nil {
 		t.Fatal(err)
@@ -296,6 +306,6 @@ func submitBrowserDetectionRequest(t *testing.T, a *App, path string, request br
 		t.Fatal(err)
 	}
 	response := httptest.NewRecorder()
-	a.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)))
+	a.Handler().ServeHTTP(response, newLocalRequest(http.MethodPost, path, bytes.NewReader(body)))
 	return response
 }

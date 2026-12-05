@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,6 +40,8 @@ func main() {
 		DetectionMinCoverage:           envFloat("PANEL_READER_DETECTION_MIN_COVERAGE", .35, logger),
 		DetectionMaxOverlap:            envFloat("PANEL_READER_DETECTION_MAX_OVERLAP", .35, logger),
 		DetectionPolygonRectangularity: envFloat("PANEL_READER_POLYGON_RECTANGULARITY", .9, logger),
+		AllowedHosts:                   envHostList("PANEL_READER_ALLOWED_HOSTS", logger),
+		AllowedOrigins:                 envList("PANEL_READER_ALLOWED_ORIGINS"),
 	}, logger)
 	if err != nil {
 		logger.Error("initialize application", "error", err)
@@ -103,4 +107,38 @@ func envOr(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// envList splits a comma-separated environment variable into trimmed, non-empty
+// entries. The application validates and normalizes them.
+func envList(name string) []string {
+	var values []string
+	for _, entry := range strings.Split(os.Getenv(name), ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			values = append(values, entry)
+		}
+	}
+	return values
+}
+
+// envHostList parses a comma-separated list of extra hostnames (no scheme or
+// path; a port is ignored) that the server accepts in the Host header. Browser
+// origins are configured separately with PANEL_READER_ALLOWED_ORIGINS.
+func envHostList(name string, logger *slog.Logger) []string {
+	var hosts []string
+	for _, entry := range strings.Split(os.Getenv(name), ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.ContainsAny(entry, "/*@ ") {
+			logger.Warn("ignoring invalid host in environment variable", "name", name, "value", entry)
+			continue
+		}
+		if host, _, err := net.SplitHostPort(entry); err == nil {
+			entry = host // hosts match on any port
+		}
+		hosts = append(hosts, entry)
+	}
+	return hosts
 }

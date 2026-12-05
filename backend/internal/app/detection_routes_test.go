@@ -61,7 +61,7 @@ func TestDetectPageReportsExternalDetectorFallback(t *testing.T) {
 			}
 
 			response := httptest.NewRecorder()
-			a.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/comics/test/pages/1/detect", nil))
+			a.Handler().ServeHTTP(response, newLocalRequest(http.MethodPost, "/api/v1/comics/test/pages/1/detect", nil))
 			if response.Code != http.StatusOK {
 				t.Fatalf("detect status = %d, body = %s", response.Code, response.Body.String())
 			}

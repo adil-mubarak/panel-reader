@@ -17,6 +17,8 @@ export interface LocalInferenceResult {
   candidates: NormalizedRfdetrPanelBox[];
   provider: "webgpu" | "wasm";
   fallbackReason?: string;
+  /** Non-fatal note, e.g. the verified model could not be cached in browser storage. */
+  storageNote?: string;
 }
 
 export async function checkMangaModelAvailability(fetcher: typeof fetch = fetch): Promise<MangaPanelManifest> {
@@ -46,6 +48,75 @@ export async function checkMangaModelAvailability(fetcher: typeof fetch = fetch)
   return manifest;
 }
 
+/** Largest accepted max(w/h, h/w) for on-device detection (mirrors the Go route's 422 unsupported_aspect). */
+export const BROWSER_MAX_ASPECT = 2.0;
+
+/** Returns a user-facing reason when the stored page shape is outside the on-device detection bound. */
+export function browserAspectError(width: number, height: number): string | null {
+  if (!(width > 0) || !(height > 0) || Math.max(width, height) / Math.min(width, height) > BROWSER_MAX_ASPECT) {
+    return "On-device Manga detection supports pages up to a 2:1 aspect ratio. Use server detection for this page.";
+  }
+  return null;
+}
+
+/**
+ * Bitmap options for the inference raster (Gate 2 edge rules): skip color management and keep
+ * alpha unpremultiplied so the worker can composite onto white like the Python reference.
+ *
+ * Orientation: the current HTML spec only defines "from-image" (default) and "flipY"; the old
+ * "none" value was renamed to "from-image". "none" is requested so that engines that still treat it
+ * as "ignore EXIF orientation" give the raw raster; engines that reject it fall back to the default.
+ * The client therefore cannot guarantee a raw (un-oriented) raster. The trusted defense is the Go
+ * route's 422 unsupported_orientation plus the stored-dimension check below.
+ */
+export const RAW_BITMAP_OPTIONS: ImageBitmapOptions = {
+  imageOrientation: "none",
+  colorSpaceConversion: "none",
+  premultiplyAlpha: "none",
+};
+
+type BitmapFactory = (image: Blob, options: ImageBitmapOptions) => Promise<ImageBitmap>;
+
+/**
+ * Decodes the page bytes (not an already-oriented <img>) into an ImageBitmap and requires its size to
+ * equal the stored page size, so a 90-degree EXIF rotation applied by the browser is caught before inference.
+ */
+export async function decodeRawPageBitmap(
+  blob: Blob,
+  storedWidth: number,
+  storedHeight: number,
+  create: BitmapFactory = (image, options) => createImageBitmap(image, options),
+): Promise<{ bitmap: ImageBitmap; orientationOption: "none" | "from-image" }> {
+  let bitmap: ImageBitmap;
+  let orientationOption: "none" | "from-image" = "none";
+  try {
+    bitmap = await create(blob, RAW_BITMAP_OPTIONS);
+  } catch (cause) {
+    if (!(cause instanceof TypeError)) throw cause;
+    orientationOption = "from-image";
+    bitmap = await create(blob, { ...RAW_BITMAP_OPTIONS, imageOrientation: "from-image" });
+  }
+  if (bitmap.width !== storedWidth || bitmap.height !== storedHeight) {
+    const decoded = `${bitmap.width} × ${bitmap.height}`;
+    bitmap.close();
+    throw new Error(`The decoded page is ${decoded} but the stored page is ${storedWidth} × ${storedHeight}; it may be rotated by EXIF metadata. Use server detection for this page.`);
+  }
+  return { bitmap, orientationOption };
+}
+
+/** Smallest accepted candidate side, in stored page pixels (mirrors the Go browser-detection route). */
+export const MIN_CANDIDATE_SIDE_PIXELS = 1;
+
+/**
+ * Drops normalized candidates narrower or shorter than one stored page pixel. The Go route rejects the
+ * whole submission if any candidate is below that size, so they are filtered before ordering and submit.
+ * Uses the same float64 expression as the server (normalized extent * page dimension).
+ */
+export function dropSubPixelCandidates<T extends { width: number; height: number }>(candidates: readonly T[], imageWidth: number, imageHeight: number): T[] {
+  return candidates.filter((candidate) => candidate.width * imageWidth >= MIN_CANDIDATE_SIDE_PIXELS
+    && candidate.height * imageHeight >= MIN_CANDIDATE_SIDE_PIXELS);
+}
+
 export function createBrowserDetectionRequest(
   revision: number,
   imageWidth: number,
@@ -69,8 +140,70 @@ export function createBrowserDetectionRequest(
   };
 }
 
+/**
+ * Overall bound for one browser detection request (F8): page decode, model download/verification,
+ * session setup, preprocessing, and inference. Submitting candidates to the Go route is not included.
+ */
+export const INFERENCE_TIMEOUT_MS = 120_000;
+
+/** Maps worker progress phases to the wording used in a timeout message ("timed out while …"). */
+export function inferenceDeadlinePhase(workerPhase: string): string {
+  switch (workerPhase) {
+    case "loading":
+    case "downloading":
+      return "downloading and verifying the Manga model";
+    case "verified-cache":
+    case "verified":
+      return "starting the ONNX session";
+    case "ready":
+    case "preprocessing":
+      return "preparing the page tensor";
+    case "inference":
+    case "complete":
+      return "running the Manga model";
+    default:
+      return "running browser inference";
+  }
+}
+
+/**
+ * Runs `task` under one deadline that starts immediately (before page decode). On timeout the task's
+ * signal is aborted, which terminates the inference worker, and the promise rejects with an error that
+ * names the phase in progress. A parent abort (user cancel) rejects with an AbortError.
+ */
+export async function runWithInferenceDeadline<T>(
+  parentSignal: AbortSignal,
+  task: (signal: AbortSignal, setPhase: (phase: string) => void) => Promise<T>,
+  timeoutMs = INFERENCE_TIMEOUT_MS,
+): Promise<T> {
+  if (parentSignal.aborted) throw abortError();
+  const controller = new AbortController();
+  let phase = "starting browser inference";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onParentAbort: (() => void) | undefined;
+  const stopped = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const seconds = Math.round(timeoutMs / 1000);
+      reject(new Error(`Browser Manga panel inference timed out after ${seconds} s while ${phase}; the inference worker was stopped. Try again or use server detection.`));
+      controller.abort();
+    }, timeoutMs);
+    onParentAbort = () => {
+      reject(abortError());
+      controller.abort();
+    };
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  });
+  try {
+    return await Promise.race([task(controller.signal, (next) => { phase = next; }), stopped]);
+  } finally {
+    clearTimeout(timer);
+    if (onParentAbort) parentSignal.removeEventListener("abort", onParentAbort);
+  }
+}
+
 export class MangaInferenceWorker {
   private worker: Worker | null = null;
+
   private nextRequestId = 0;
   private active: {
     id: number;
@@ -81,23 +214,22 @@ export class MangaInferenceWorker {
     abortListener: () => void;
   } | null = null;
 
+  /** Takes ownership of `bitmap`: it is transferred to the worker or closed on failure. */
   async run(
-    image: HTMLImageElement,
+    bitmap: ImageBitmap,
     manifest: MangaPanelManifest,
     signal: AbortSignal,
     onProgress: (progress: InferenceProgress) => void,
   ): Promise<LocalInferenceResult> {
-    if (signal.aborted) throw abortError();
-    if (this.active) throw new Error("Manga panel inference is already running.");
-    const imageWidth = image.naturalWidth;
-    const imageHeight = image.naturalHeight;
+    if (signal.aborted) { bitmap.close(); throw abortError(); }
+    if (this.active) { bitmap.close(); throw new Error("Manga panel inference is already running."); }
+    const imageWidth = bitmap.width;
+    const imageHeight = bitmap.height;
     if (!Number.isSafeInteger(imageWidth) || !Number.isSafeInteger(imageHeight)
         || imageWidth <= 0 || imageHeight <= 0 || imageWidth * imageHeight > 60_000_000) {
+      bitmap.close();
       throw new Error("Page image dimensions exceed browser inference limits (60 megapixels).");
     }
-    // This prevents a second bitmap allocation; the reader/preloader has already decoded the HTMLImageElement.
-    const bitmap = await createImageBitmap(image);
-    if (signal.aborted) { bitmap.close(); throw abortError(); }
     const id = ++this.nextRequestId;
     const worker = this.getWorker();
     return new Promise((resolve, reject) => {
@@ -127,6 +259,7 @@ export class MangaInferenceWorker {
       candidates?: NormalizedRfdetrPanelBox[];
       provider?: "webgpu" | "wasm";
       fallbackReason?: string;
+      storageNote?: string;
       message?: string;
     }>) => {
       const pending = this.active;
@@ -135,24 +268,32 @@ export class MangaInferenceWorker {
         pending.onProgress({ phase: event.data.phase ?? "working", percent: event.data.percent });
       } else if (event.data.type === "result") {
         this.finish();
-        pending.resolve({ candidates: event.data.candidates ?? [], provider: event.data.provider ?? "wasm", fallbackReason: event.data.fallbackReason });
+        pending.resolve({ candidates: event.data.candidates ?? [], provider: event.data.provider ?? "wasm", fallbackReason: event.data.fallbackReason, storageNote: event.data.storageNote });
       } else {
         this.finish();
         pending.reject(new Error(event.data.message ?? "Browser Manga panel inference failed."));
       }
     };
+    // A worker-level error (for example a failed module load) can leave the worker unable to answer
+    // later requests, so discard it; the next run starts a fresh worker instead of waiting forever.
     worker.onerror = (event) => {
-      const pending = this.active;
-      this.finish();
-      pending?.reject(new Error(event.message || "Browser inference worker failed."));
+      event.preventDefault?.();
+      this.failWorker(worker, new Error(event.message || "Browser inference worker failed."));
     };
     worker.onmessageerror = () => {
-      const pending = this.active;
-      this.finish();
-      pending?.reject(new Error("Browser inference worker returned an unreadable result."));
+      this.failWorker(worker, new Error("Browser inference worker returned an unreadable result."));
     };
     this.worker = worker;
     return worker;
+  }
+
+  private failWorker(worker: Worker, error: Error): void {
+    if (this.worker !== worker) return;
+    const pending = this.active;
+    this.finish();
+    worker.terminate();
+    this.worker = null;
+    pending?.reject(error);
   }
 
   private finish(): void {

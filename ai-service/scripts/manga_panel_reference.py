@@ -13,7 +13,9 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import struct
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,20 @@ MANIFEST_PATH = (
     / "manga-panel-rfdetr.v1.json"
 )
 IMAGE_SIZE = 576
+
+# Page edge rules for the RF-DETR browser path (architect decision p2-edge-rules):
+# limits mirror Go's import checks; the aspect bound mirrors the Go browser-detection route.
+MAX_PAGE_SIDE = 65_535
+MAX_PAGE_PIXELS = 60_000_000
+MAX_ASPECT_RATIO = 2.0
+EXIF_ORIENTATION_TAG = 0x0112
+# Bounded PNG eXIf scan, identical to Go maxOrientationScanBytes / maxPNGHeaderChunks.
+MAX_ORIENTATION_SCAN_BYTES = 64 << 10
+MAX_PNG_HEADER_CHUNKS = 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SIXTEEN_BIT_GRAY_MODES = {"I;16", "I;16L", "I;16B", "I;16N", "I"}
+ALPHA_MODES = {"RGBA", "RGBa", "LA", "La", "PA"}
+OPAQUE_MODES = {"1", "L", "P", "RGB"}
 
 
 def sha256_file(path: Path) -> str:
@@ -63,6 +79,167 @@ def verify_model(model_path: Path, manifest: dict[str, Any]) -> str:
     return actual
 
 
+def check_page_geometry(width: int, height: int) -> None:
+    """Fail closed on invalid, oversized, or out-of-scope page shapes (stored raw dimensions)."""
+    if width <= 0 or height <= 0:
+        raise RuntimeError("Input image has invalid dimensions")
+    if width > MAX_PAGE_SIDE or height > MAX_PAGE_SIDE or width * height > MAX_PAGE_PIXELS:
+        raise RuntimeError(
+            f"page_too_large: {width}x{height} exceeds {MAX_PAGE_SIDE} px per side "
+            f"or {MAX_PAGE_PIXELS // 1_000_000} megapixels"
+        )
+    aspect = max(width / height, height / width)
+    if aspect > MAX_ASPECT_RATIO:
+        raise RuntimeError(
+            f"unsupported_aspect: {width}x{height} has aspect ratio {aspect:.3f}, "
+            f"above the {MAX_ASPECT_RATIO} limit for this model"
+        )
+
+
+class OrientationUnverifiable(ValueError):
+    """The orientation metadata could not be verified within bounds (fail closed)."""
+
+
+def exif_orientation(tiff: bytes) -> int:
+    """Read Orientation (0x0112) from IFD0 of a bare TIFF structure.
+
+    Mirrors Go exifOrientation: IFD0 only, no IFD links followed; a missing tag is 1; a
+    malformed header, an IFD outside the buffer, a tag that is not SHORT/count 1, a
+    duplicate tag, or a value outside 1..8 is unverifiable.
+    """
+    if len(tiff) < 8:
+        raise OrientationUnverifiable("TIFF header too short")
+    if tiff[:2] == b"II":
+        order = "<"
+    elif tiff[:2] == b"MM":
+        order = ">"
+    else:
+        raise OrientationUnverifiable("bad TIFF byte order")
+    if struct.unpack(order + "H", tiff[2:4])[0] != 42:
+        raise OrientationUnverifiable("bad TIFF magic")
+    offset = struct.unpack(order + "I", tiff[4:8])[0]
+    if offset < 8 or offset + 2 > len(tiff):
+        raise OrientationUnverifiable("IFD0 offset outside the EXIF data")
+    count = struct.unpack(order + "H", tiff[offset:offset + 2])[0]
+    entries = offset + 2
+    if entries + count * 12 > len(tiff):
+        raise OrientationUnverifiable("IFD0 entries outside the EXIF data")
+    orientation = 0
+    for index in range(count):
+        entry = tiff[entries + index * 12:entries + index * 12 + 12]
+        tag, kind, value_count = struct.unpack(order + "HHI", entry[:8])
+        if tag != EXIF_ORIENTATION_TAG:
+            continue
+        if orientation != 0 or kind != 3 or value_count != 1:
+            raise OrientationUnverifiable("duplicate or wrongly typed Orientation tag")
+        orientation = struct.unpack(order + "H", entry[8:10])[0]
+        if not 1 <= orientation <= 8:
+            raise OrientationUnverifiable(f"Orientation value {orientation} outside 1..8")
+    return orientation or 1
+
+
+def png_orientation(header: bytes) -> int:
+    """Return the eXIf orientation of a PNG from its leading bytes (at most 64 KiB).
+
+    Mirrors Go pngOrientation: exact signature, IHDR first, chunks scanned only up to IDAT or
+    IEND (at most 1,024), each scanned chunk inside the window with a matching CRC-32, length
+    at most 2^31-1, and more than one eXIf rejected. No eXIf before IDAT means orientation 1.
+    """
+    if header[:len(PNG_SIGNATURE)] != PNG_SIGNATURE:
+        raise OrientationUnverifiable("bad PNG signature")
+    exif: bytes | None = None
+    position = len(PNG_SIGNATURE)
+    for chunk_index in range(MAX_PNG_HEADER_CHUNKS):
+        if position + 8 > len(header):
+            raise OrientationUnverifiable("truncated PNG chunk header")
+        length = struct.unpack(">I", header[position:position + 4])[0]
+        kind = header[position + 4:position + 8]
+        if length > 0x7FFFFFFF or (chunk_index == 0 and kind != b"IHDR"):
+            raise OrientationUnverifiable("invalid PNG chunk layout")
+        if kind in (b"IDAT", b"IEND"):
+            return 1 if exif is None else exif_orientation(exif)
+        end = position + 8 + length + 4
+        if end > len(header):
+            raise OrientationUnverifiable("PNG metadata before IDAT is truncated or exceeds the scan window")
+        data = header[position + 8:position + 8 + length]
+        stored_crc = struct.unpack(">I", header[position + 8 + length:end])[0]
+        if zlib.crc32(header[position + 4:position + 8 + length]) & 0xFFFFFFFF != stored_crc:
+            raise OrientationUnverifiable(f"PNG {kind!r} chunk CRC mismatch")
+        if kind == b"eXIf":
+            if exif is not None:
+                raise OrientationUnverifiable("more than one eXIf chunk")
+            exif = data
+        position = end
+    raise OrientationUnverifiable("too many PNG chunks before IDAT")
+
+
+def check_png_orientation(image_path: Path) -> None:
+    """Reject a PNG whose eXIf orientation is not 1, before any decoder sees the file.
+
+    Runs on the raw leading bytes (like the Go route, whose DecodeConfig reads only IHDR), so
+    corrupt pre-IDAT metadata yields unsupported_orientation rather than a decoder error.
+    Files without the PNG signature are left to check_orientation.
+    """
+    try:
+        with image_path.open("rb") as source:
+            header = source.read(MAX_ORIENTATION_SCAN_BYTES)
+    except OSError as error:
+        raise RuntimeError(f"Cannot read image {image_path}: {error}") from error
+    if not header.startswith(PNG_SIGNATURE):
+        return
+    try:
+        orientation = png_orientation(header)
+    except OrientationUnverifiable as error:
+        raise RuntimeError(f"unsupported_orientation: PNG orientation could not be verified ({error})") from error
+    if orientation != 1:
+        raise RuntimeError(
+            f"unsupported_orientation: EXIF orientation {orientation!r} is not supported; only 1 is accepted"
+        )
+
+
+def check_orientation(image: Image.Image) -> None:
+    """Reject JPEGs whose EXIF orientation is not 1; the reference never transposes.
+
+    PNG eXIf is handled earlier by check_png_orientation; GIF has no orientation (1).
+    """
+    if image.format != "JPEG":
+        return
+    try:
+        orientation = image.getexif().get(EXIF_ORIENTATION_TAG)
+    except Exception as error:  # malformed EXIF: fail closed like the Go reader
+        raise RuntimeError(f"unsupported_orientation: unreadable EXIF data ({error})") from error
+    if orientation is not None and orientation != 1:
+        raise RuntimeError(
+            f"unsupported_orientation: EXIF orientation {orientation!r} is not supported; only 1 is accepted"
+        )
+
+
+def page_to_rgb(image: Image.Image) -> Image.Image:
+    """Convert a decoded page to 8-bit RGB using the agreed edge rules.
+
+    - 16-bit grayscale is reduced by >> 8 (Pillow's own 16-bit RGB PNG unpacker also keeps the high byte).
+    - Alpha and palette/tRNS transparency are composited onto opaque white.
+    - CMYK and other color models are rejected; embedded ICC profiles are ignored (raw samples).
+    """
+    mode = image.mode
+    if mode == "CMYK":
+        raise RuntimeError("unsupported_color_model: CMYK pages are not supported")
+    if mode in SIXTEEN_BIT_GRAY_MODES:
+        if "transparency" in image.info:
+            raise RuntimeError("unsupported_color_model: 16-bit grayscale with tRNS transparency is not supported")
+        samples = np.asarray(image, dtype=np.int64)
+        if samples.size and (samples.min() < 0 or samples.max() > 0xFFFF):
+            raise RuntimeError(f"unsupported_color_model: {mode} samples outside the 16-bit range")
+        return Image.fromarray((samples >> 8).astype(np.uint8), mode="L").convert("RGB")
+    if mode in ALPHA_MODES or (mode in OPAQUE_MODES and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(white, rgba).convert("RGB")
+    if mode in OPAQUE_MODES:
+        return image.convert("RGB")
+    raise RuntimeError(f"unsupported_color_model: image mode {mode} is not supported")
+
+
 def preprocess_image(image_path: Path, manifest: dict[str, Any]) -> tuple[np.ndarray, tuple[int, int]]:
     input_spec = manifest.get("input", {})
     preprocessing = input_spec.get("preprocessing", {})
@@ -77,17 +254,18 @@ def preprocess_image(image_path: Path, manifest: dict[str, Any]) -> tuple[np.nda
     ):
         raise RuntimeError("Manifest input/preprocessing contract is unsupported")
 
+    check_png_orientation(image_path)
     try:
         with Image.open(image_path) as image:
             original_width, original_height = image.size
-            if original_width <= 0 or original_height <= 0:
-                raise RuntimeError("Input image has invalid dimensions")
-            resized = image.convert("RGB").resize(
+            check_page_geometry(original_width, original_height)
+            check_orientation(image)
+            resized = page_to_rgb(image).resize(
                 (IMAGE_SIZE, IMAGE_SIZE),
                 resample=Image.Resampling.BILINEAR,
             )
             pixels = np.asarray(resized, dtype=np.float32) / np.float32(255.0)
-    except OSError as error:
+    except (OSError, Image.DecompressionBombError) as error:
         raise RuntimeError(f"Cannot decode image {image_path}: {error}") from error
 
     mean = np.asarray(preprocessing.get("mean"), dtype=np.float32).reshape(1, 1, 3)

@@ -78,6 +78,19 @@ Have security_engineer perform a read-only archive-import threat review. Do not 
 
 Codex's subagent tools are supplied by the active harness/session; agent TOML files define identity, selection description, and instructions. If the active client/session does not expose subagents, the files alone cannot create runtime delegation. Check the active Codex version and client support before diagnosing an unavailable agent.
 
+## Claude Code agents
+
+`.claude/agents/` mirrors the Codex specialists as Claude Code subagents (Markdown with YAML frontmatter). Each file keeps the same instructions as its `.codex/agents/*.toml` source, uses a hyphenated name (for example `backend-engineer` for `backend_engineer`), and adds the required report format.
+
+Differences from the Codex setup:
+
+- There is no `lead-orchestrator` subagent. Claude Code subagents cannot spawn other subagents, so the main Claude Code session acts as the lead orchestrator.
+- `security-engineer` and `research-analyst` are denied the `Edit`, `Write`, and `NotebookEdit` tools to enforce their read-only roles. Other agents inherit the parent session's tools, model, and permissions.
+- Claude Code has no equivalent of the `max_concurrent_threads_per_session` setting in `.codex/config.toml`. The orchestrator limits parallel delegation itself.
+- Each agent sets `model:` to balance token use against quality. `opus` is used for roles that make design or security decisions or write subtle, high-risk code: `system-architect`, `security-engineer`, `backend-engineer`, `frontend-engineer`, `image-processing-engineer`, and `ai-ml-engineer`. `sonnet` is used for plan-driven roles whose output the orchestrator verifies: `qa-test-engineer`, `performance-engineer`, `research-analyst`, `devops-engineer`, `documentation-engineer`, and `github-manager`. For an unusually hard task in a Sonnet role, switch that session to Opus with `/model opus`.
+
+Invoke one by name, for example: `Use the backend-engineer agent to ...`. When an agent's role changes, update the `.codex/agents/` and `.claude/agents/` files together.
+
 ## How to extend the team
 
 1. Confirm the need is a distinct, repeatable responsibility that does not duplicate an existing owner.

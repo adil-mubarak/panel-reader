@@ -50,7 +50,7 @@ Use this page to find project guidance and the audit and browser-inference migra
 
 ### Verification and risk
 
-- [Frontend tests and synthetic Python/browser parity](./phases/phase-2/FRONTEND_TEST_REPORT.md)
+- [Frontend tests and historical synthetic Python/browser parity](./phases/phase-2/FRONTEND_TEST_REPORT.md) (current parity results are in the [model manifest specification](./phases/phase-2/MODEL_MANIFEST_SPEC.md#parity-evidence-gate-2))
 - [Backend compatibility](./phases/phase-2/BACKEND_COMPATIBILITY_REPORT.md)
 - [Performance measurements](./phases/phase-2/PERFORMANCE_REPORT.md)
 - [Read-only security review](./phases/phase-2/SECURITY_REVIEW.md)

@@ -5,8 +5,10 @@ import { preloadImage, preloadWindow } from "./reader/preloading/images";
 import { ReaderControls, ReaderSpeed, SPEEDS } from "./reader/ReaderControls";
 import { ReaderStage } from "./reader/ReaderStage";
 import { adaptRfdetrPanelBoxes } from "./reader/inference/geometry";
-import { checkMangaModelAvailability, createBrowserDetectionRequest, MangaInferenceWorker, type InferenceProgress } from "./reader/inference/browser-detection";
+import { browserAspectError, checkMangaModelAvailability, createBrowserDetectionRequest, decodeRawPageBitmap, dropSubPixelCandidates, inferenceDeadlinePhase, MangaInferenceWorker, runWithInferenceDeadline, type InferenceProgress } from "./reader/inference/browser-detection";
 import { modelIdentity, type MangaPanelManifest } from "./reader/inference/manifest";
+import { panelPositionLabel } from "./reader/reader-labels";
+import { effectiveDetectionProvider, FrameRevisionConflictError, persistDetectionProvider, readDetectionProvider, requestServerDetection, saveFrames, submitBrowserDetection, type DetectionProvider, type PageFrameState } from "./reader/frames-api";
 
 const API = "/api/v1";
 
@@ -47,8 +49,6 @@ interface Page {
 }
 
 type ReaderMode = "panel" | "page" | "book";
-type DetectionProvider = "server" | "browser";
-const DETECTION_PROVIDER_KEY = "panel-reader:auto-detect-provider";
 
 interface SavedProgress {
   page: number;
@@ -84,7 +84,7 @@ export function App() {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [imageError, setImageError] = useState("");
   const [importContentType, setImportContentType] = useState<"comic" | "manga" | "webtoon">("comic");
-  const [detectionProvider, setDetectionProvider] = useState<DetectionProvider>(readDetectionProvider);
+  const [detectionProvider, setDetectionProvider] = useState<DetectionProvider>(() => readDetectionProvider(safeLocalStorage()));
   const [mangaManifest, setMangaManifest] = useState<MangaPanelManifest | null>(null);
   const [localInferenceStatus, setLocalInferenceStatus] = useState("Checking same-origin Manga model availability…");
   const changingRef = useRef(false);
@@ -115,10 +115,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    try {
-      if (detectionProvider === "server") localStorage.removeItem(DETECTION_PROVIDER_KEY);
-      else localStorage.setItem(DETECTION_PROVIDER_KEY, detectionProvider);
-    } catch { /* Private browsing may disable localStorage; server remains the in-memory default. */ }
+    persistDetectionProvider(safeLocalStorage(), detectionProvider);
   }, [detectionProvider]);
 
   useEffect(() => {
@@ -305,27 +302,15 @@ export function App() {
   ): Promise<FocusFrame[]> {
     if (!comic) throw new Error("Open a comic before detecting frames.");
     const comicId = comic.id;
-    const provider = comic.contentType === "manga" ? detectionProvider : "server";
+    const provider = effectiveDetectionProvider(comic.contentType, detectionProvider);
     const pageNumber = page.number;
     if (provider === "server") {
       onProgress("Contacting server detector…");
       if (signal.aborted) throw abortError();
       onCommitStart();
-      const response = await fetch(`${API}/comics/${comicId}/pages/${pageNumber}/detect${reset ? "?reset=true" : ""}`, { method: "POST" });
-      if (!response.ok) {
-        const body = await response.json() as APIError;
-        throw new Error(body.error?.message ?? "Could not detect panels.");
-      }
-      const detected = await response.json() as { revision: number; frames: FocusFrame[]; reviewStatus: string; detectionReport: Page["detectionReport"] };
+      const detected = await requestServerDetection(fetch, API, comicId, pageNumber, reset);
       if (activeComicIdRef.current === comicId) {
-        setPages((current) => current.map((item) => item.number === pageNumber ? {
-          ...item,
-          frames: detected.frames,
-          revision: detected.revision,
-          frameSetupComplete: true,
-          reviewStatus: detected.reviewStatus,
-          detectionReport: detected.detectionReport,
-        } : item));
+        applyPageState(pageNumber, detected, true);
         setPanelIndex(0);
       }
       onProgress("Server detection complete.");
@@ -334,21 +319,35 @@ export function App() {
 
     if (!mangaManifest) throw new Error(`Local Manga inference is unavailable: ${localInferenceStatus}`);
     const revision = page.revision;
-    onProgress("Loading the decoded page image…");
-    const image = await preloadImage(page.image_url);
-    if (signal.aborted) throw abortError();
-    if (image.naturalWidth !== page.width || image.naturalHeight !== page.height) {
-      throw new Error(`Page dimensions changed: expected ${page.width} × ${page.height}, decoded ${image.naturalWidth} × ${image.naturalHeight}.`);
-    }
-
-    const worker = inferenceWorkerRef.current ?? (inferenceWorkerRef.current = new MangaInferenceWorker());
-    const inference = await worker.run(image, mangaManifest, signal, (progress: InferenceProgress) => {
-      const percentage = progress.percent === undefined ? "" : ` ${progress.percent}%`;
-      onProgress(`${inferencePhase(progress.phase)}${percentage}`);
+    const manifest = mangaManifest;
+    // Same bound as the Go route's 422 unsupported_aspect, checked first so no inference is wasted.
+    const aspectError = browserAspectError(page.width, page.height);
+    if (aspectError) throw new Error(aspectError);
+    // One overall deadline covers decode, model load/verification, preprocessing, and inference.
+    const { image, inference } = await runWithInferenceDeadline(signal, async (deadlineSignal, setPhase) => {
+      setPhase("loading the page image");
+      onProgress("Loading the page image…");
+      // Decode from the page bytes rather than the reader's <img>, which the browser has already EXIF-oriented.
+      const pageResponse = await fetch(page.image_url, { signal: deadlineSignal, credentials: "same-origin" });
+      if (!pageResponse.ok) throw new Error(`Could not load the page image (${pageResponse.status}).`);
+      const pageBlob = await pageResponse.blob();
+      setPhase("decoding the page image");
+      const { bitmap } = await decodeRawPageBitmap(pageBlob, page.width, page.height);
+      if (deadlineSignal.aborted) { bitmap.close(); throw abortError(); }
+      const decoded = { naturalWidth: bitmap.width, naturalHeight: bitmap.height };
+      setPhase("starting the inference worker");
+      const worker = inferenceWorkerRef.current ?? (inferenceWorkerRef.current = new MangaInferenceWorker());
+      const result = await worker.run(bitmap, manifest, deadlineSignal, (progress: InferenceProgress) => {
+        setPhase(inferenceDeadlinePhase(progress.phase));
+        const percentage = progress.percent === undefined ? "" : ` ${progress.percent}%`;
+        onProgress(`${inferencePhase(progress.phase)}${percentage}`);
+      });
+      return { image: decoded, inference: result };
     });
     if (signal.aborted) throw abortError();
     const identity = modelIdentity(mangaManifest);
-    const localFrames = adaptRfdetrPanelBoxes(inference.candidates, comic.readingDirection, identity.modelRevision);
+    const pageSizedCandidates = dropSubPixelCandidates(inference.candidates, image.naturalWidth, image.naturalHeight);
+    const localFrames = adaptRfdetrPanelBoxes(pageSizedCandidates, comic.readingDirection, identity.modelRevision);
     const candidates = localFrames.map((frame) => ({
       x: frame.x,
       y: frame.y,
@@ -363,53 +362,33 @@ export function App() {
     onProgress(`${providerSummary} inference complete; submitting candidates…`);
     if (signal.aborted) throw abortError();
     onCommitStart();
-    let response: Response;
+    let detected: PageFrameState;
     try {
-      response = await fetch(`${API}/comics/${comicId}/pages/${pageNumber}/browser-detection${reset ? "?reset=true" : ""}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
-      });
+      detected = await submitBrowserDetection(fetch, API, comicId, pageNumber, request, reset);
     } catch (cause) {
-      await refreshPageFrames(comicId, pageNumber).catch(() => undefined);
+      // A revision conflict carries the reloaded server frames; other failures leave state untouched so a
+      // later save against the stale revision surfaces as a conflict instead of overwriting server frames.
+      if (cause instanceof FrameRevisionConflictError && cause.latest && activeComicIdRef.current === comicId) {
+        applyPageState(pageNumber, cause.latest, cause.latest.frames.some((frame) => frame.isEnabled));
+      }
       throw cause;
     }
-    if (!response.ok) {
-      if (response.status === 409) await refreshPageFrames(comicId, pageNumber).catch(() => undefined);
-      const body = await response.json() as APIError;
-      throw new Error(body.error?.message ?? "Could not submit browser panel candidates.");
-    }
-    const detected = await response.json() as { revision: number; frames: FocusFrame[]; reviewStatus: string; detectionReport: Page["detectionReport"] };
-    if (!Array.isArray(detected.frames) || !Number.isSafeInteger(detected.revision)) {
-      throw new Error("Browser detection endpoint returned an invalid frames response.");
-    }
     if (activeComicIdRef.current === comicId) {
-      setPages((current) => current.map((item) => item.number === pageNumber ? {
-        ...item,
-        frames: detected.frames,
-        revision: detected.revision,
-        frameSetupComplete: true,
-        reviewStatus: detected.reviewStatus ?? item.reviewStatus,
-        detectionReport: detected.detectionReport ?? item.detectionReport,
-      } : item));
+      applyPageState(pageNumber, detected, true);
       setPanelIndex(0);
     }
-    onProgress(`Saved ${detected.frames.length} Manga candidates with ${providerSummary}.`);
+    onProgress(`Saved ${detected.frames.length} Manga candidates with ${providerSummary}.${inference.storageNote ? ` Note: ${inference.storageNote}` : ""}`);
     return detected.frames;
   }
 
-  async function refreshPageFrames(comicId: string, pageNumber: number): Promise<void> {
-    const response = await fetch(`${API}/comics/${comicId}/pages/${pageNumber}/frames`);
-    if (!response.ok) return;
-    const latest = await response.json() as { revision: number; frames: FocusFrame[]; reviewStatus: string; detectionReport: Page["detectionReport"] };
-    if (activeComicIdRef.current !== comicId) return;
+  function applyPageState(pageNumber: number, state: PageFrameState, frameSetupComplete: boolean): void {
     setPages((current) => current.map((item) => item.number === pageNumber ? {
       ...item,
-      frames: latest.frames,
-      revision: latest.revision,
-      frameSetupComplete: latest.frames.some((frame) => frame.isEnabled),
-      reviewStatus: latest.reviewStatus,
-      detectionReport: latest.detectionReport,
+      frames: state.frames,
+      revision: state.revision,
+      frameSetupComplete,
+      reviewStatus: state.reviewStatus ?? item.reviewStatus,
+      detectionReport: state.detectionReport ?? item.detectionReport,
     } : item));
   }
 
@@ -499,11 +478,11 @@ export function App() {
   if (comic && pages.length > 0) {
     const page = pages[pageIndex];
     const positionLabel = readerMode === "panel"
-      ? `Page ${pageIndex + 1} · Frame ${panelIndex + 1}/${Math.max(1, activeFrames(page).length)}`
+      ? panelPositionLabel(pageIndex + 1, panelIndex, activeFrames(page).length)
       : readerMode === "book" ? `${pages.length} pages` : `${pageIndex + 1} / ${pages.length}`;
     if (editingFrames) {
-      const effectiveDetectionProvider = comic.contentType === "manga" ? detectionProvider : "server";
-      return <FrameEditor key={page.number} image={page.image_url} initialFrames={page.frames} reviewStatus={page.reviewStatus || "unreviewed"} detectionReport={page.detectionReport || { warnings: [], panelCount: page.frames.length, coverage: 0, averageConfidence: 0 }} contentType={comic.contentType} detectionProvider={effectiveDetectionProvider} localInferenceAvailable={!!mangaManifest} localInferenceStatus={localInferenceStatus} onDetectionProviderChange={setDetectionProvider} onCancel={() => setEditingFrames(false)} onExport={(format) => { window.location.href = `${API}/comics/${comic.id}/training-export?format=${format}`; }} onApprove={async (approved) => {
+      const editorDetectionProvider = effectiveDetectionProvider(comic.contentType, detectionProvider);
+      return <FrameEditor key={page.number} image={page.image_url} initialFrames={page.frames} reviewStatus={page.reviewStatus || "unreviewed"} detectionReport={page.detectionReport || { warnings: [], panelCount: page.frames.length, coverage: 0, averageConfidence: 0 }} contentType={comic.contentType} detectionProvider={editorDetectionProvider} localInferenceAvailable={!!mangaManifest} localInferenceStatus={localInferenceStatus} localModelSizeBytes={mangaManifest?.source.size_bytes} onDetectionProviderChange={setDetectionProvider} onCancel={() => setEditingFrames(false)} onExport={(format) => { window.location.href = `${API}/comics/${comic.id}/training-export?format=${format}`; }} onApprove={async (approved) => {
         const response = await fetch(`${API}/comics/${comic.id}/pages/${page.number}/${approved ? "approve" : "unapprove"}`, { method: "POST" });
         if (!response.ok) {
           const body = await response.json() as APIError;
@@ -512,17 +491,17 @@ export function App() {
         const result = await response.json() as { reviewStatus: string };
         setPages((current) => current.map((item, index) => index === pageIndex ? { ...item, reviewStatus: result.reviewStatus } : item));
       }} onDetect={(reset, signal, onProgress, onCommitStart) => detectFrames(page, reset, signal, onProgress, onCommitStart)} onSave={async (frames) => {
-        const response = await fetch(`${API}/comics/${comic.id}/pages/${page.number}/frames`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ revision: page.revision, frames }),
-        });
-        if (!response.ok) {
-          const body = await response.json() as APIError;
-          throw new Error(body.error?.message ?? "Could not save frames.");
+        const comicId = comic.id;
+        let saved: PageFrameState;
+        try {
+          saved = await saveFrames(fetch, API, comicId, page.number, page.revision, frames);
+        } catch (cause) {
+          if (cause instanceof FrameRevisionConflictError && cause.latest && activeComicIdRef.current === comicId) {
+            applyPageState(page.number, cause.latest, cause.latest.frames.some((frame) => frame.isEnabled));
+          }
+          throw cause;
         }
-        const saved = await response.json() as { revision: number; frames: FocusFrame[]; reviewStatus: string; detectionReport: Page["detectionReport"] };
-        setPages((current) => current.map((item, index) => index === pageIndex ? { ...item, frames: saved.frames, revision: saved.revision, frameSetupComplete: saved.frames.some((frame) => frame.isEnabled), reviewStatus: saved.reviewStatus, detectionReport: saved.detectionReport } : item));
+        if (activeComicIdRef.current === comicId) applyPageState(page.number, saved, saved.frames.some((frame) => frame.isEnabled));
       }} />;
     }
     return (
@@ -641,11 +620,11 @@ function activeFrames(page: Page): FocusFrame[] {
   return page.frames.filter((frame) => frame.isEnabled).sort((a, b) => a.order - b.order);
 }
 
-function readDetectionProvider(): DetectionProvider {
+function safeLocalStorage(): Storage | undefined {
   try {
-    return localStorage.getItem(DETECTION_PROVIDER_KEY) === "browser" ? "browser" : "server";
+    return window.localStorage;
   } catch {
-    return "server";
+    return undefined;
   }
 }
 

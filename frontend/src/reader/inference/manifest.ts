@@ -4,6 +4,21 @@ export const MODEL_CACHE_NAME = "panel-reader-verified-manga-panel-models-v1";
 export const PANEL_CLASS_INDEX = 1;
 export const PANEL_CONFIDENCE_THRESHOLD = 0.4;
 
+/**
+ * Model identity pinned in code (security finding F4). The served manifest must match these values
+ * before any model bytes are fetched, so swapping both the manifest and the ONNX file cannot run a
+ * different model. Keep in sync with the Go allowlist constants in
+ * backend/internal/app/browser_detection_routes.go (checked by browser_detection_identity_test.go
+ * against the same manifest file, and by the frontend contract test).
+ */
+export const PINNED_MANGA_PANEL_MODEL = Object.freeze({
+  modelId: "forkger/manga-panel-rfdetr",
+  fileCommit: "0f3e11d",
+  file: "manga-panel-rfdetr-med-576.onnx",
+  sha256: "38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29",
+  sizeBytes: 120_592_688,
+});
+
 export interface MangaPanelManifest {
   schema_version: 1;
   model_id: string;
@@ -94,6 +109,13 @@ export function validateMangaPanelManifest(value: unknown): MangaPanelManifest {
       || decoding.sort !== "descending score, then ascending query index"
       || decoding.box_output !== "normalized xyxy clipped to [0, 1]") {
     throw new Error("Manga panel model output or decoding contract is unsupported.");
+  }
+  if (value.model_id !== PINNED_MANGA_PANEL_MODEL.modelId
+      || source.file_commit !== PINNED_MANGA_PANEL_MODEL.fileCommit
+      || source.file !== PINNED_MANGA_PANEL_MODEL.file
+      || source.sha256.toLowerCase() !== PINNED_MANGA_PANEL_MODEL.sha256
+      || source.size_bytes !== PINNED_MANGA_PANEL_MODEL.sizeBytes) {
+    throw new Error("Manga panel model manifest does not match the model identity pinned in this build; the model was not loaded.");
   }
   const panelClass = value.classes?.find((item: unknown) => isRecord(item) && item.id === PANEL_CLASS_INDEX);
   if (!panelClass || panelClass.name !== "panel" || panelClass.threshold !== PANEL_CONFIDENCE_THRESHOLD) {

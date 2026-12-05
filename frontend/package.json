@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test:inference": "node --experimental-loader ./src/reader/inference/node-test-loader.mjs --test src/reader/inference/inference-contract.test.mjs tests/inference-geometry.test.ts"
+    "test:inference": "node --experimental-loader ./src/reader/inference/node-test-loader.mjs --test src/reader/inference/inference-contract.test.mjs tests/inference-geometry.test.ts tests/frames-api.test.ts tests/inference-worker-client.test.ts tests/model-store.test.ts tests/model-pin.test.ts tests/pil-resample.test.ts tests/editor-labels.test.ts tests/edge-rules.test.ts"
   },
   "dependencies": {
     "@vitejs/plugin-react": "6.0.5",

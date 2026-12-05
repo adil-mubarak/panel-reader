@@ -1,5 +1,11 @@
 # Image Preprocessing Specification
 
+> **Historical Phase 1 record.** This document describes the Phase 1 YOLO11n-seg COCO proof-of-concept export: `[1,3,640,640]` letterbox input and 80 COCO classes. It is kept as written. It does not describe the current browser panel model, `forkger/manga-panel-rfdetr`, which uses `[1,3,576,576]` stretch-resize input and ImageNet mean/std normalization. For that model, see [MODEL_MANIFEST_SPEC.md](../phase-2/MODEL_MANIFEST_SPEC.md) and the manifest [`frontend/public/models/manga-panel-rfdetr.v1.json`](../../../frontend/public/models/manga-panel-rfdetr.v1.json).
+
+## Current model: RF-DETR stretch contract
+
+The RF-DETR browser model's preprocessing is defined in [MODEL_MANIFEST_SPEC.md](../phase-2/MODEL_MANIFEST_SPEC.md#preprocessing-resample-contract), not in this document. That definition covers the stretch to 576x576, Pillow 13.0.0 BILINEAR resampling and its browser port, and ImageNet normalization. The sections below are unchanged Phase 1 history.
+
 ## Contract
 
 The verified exporter input is one static FP32 tensor with shape `[1,3,640,640]`, RGB channel order, values in `[0,1]`. The browser implements the reference letterbox contract; a numerical tensor-by-tensor Python/browser comparison has not yet been recorded.

@@ -1,12 +1,14 @@
 import type { InferenceSession } from "onnxruntime-web";
 import type { MangaPanelManifest } from "./manifest";
-import { MODEL_CACHE_NAME, localModelUrl } from "./manifest";
+import { MODEL_CACHE_NAME, localModelUrl, validateMangaPanelManifest } from "./manifest";
 import { decodeRfdetrPanelTensors } from "./decoder";
+import { bandRowsFor, pilBilinearResizeRows, precomputeCoefficients } from "./pil-resample";
+import { matchesSha256, openModelCache, readVerifiedCachedModel, storeVerifiedModel, WEBGPU_EXECUTION_PROVIDER_ENABLED } from "./model-store";
 
 type WorkerRequest = { type: "infer"; requestId: number; manifest: MangaPanelManifest; bitmap: ImageBitmap } | { type: "cancel"; requestId: number };
 type WorkerResponse =
   | { type: "progress"; requestId: number; phase: string; percent?: number }
-  | { type: "result"; requestId: number; candidates: ReturnType<typeof decodeRfdetrPanelTensors>; provider: "webgpu" | "wasm"; fallbackReason?: string }
+  | { type: "result"; requestId: number; candidates: ReturnType<typeof decodeRfdetrPanelTensors>; provider: "webgpu" | "wasm"; fallbackReason?: string; storageNote?: string }
   | { type: "error"; requestId: number; message: string };
 
 interface WorkerScope {
@@ -36,13 +38,16 @@ async function runInference(request: Extract<WorkerRequest, { type: "infer" }>):
   const { requestId, manifest, bitmap } = request;
   activeRequest = requestId;
   activeController = new AbortController();
+  let storageNote: string | undefined;
   try {
     if (!session || !loadedManifest || loadedManifest.source.sha256 !== manifest.source.sha256) {
       await closeSession();
-      progress(requestId, "loading", 0);
-      const modelBytes = await verifiedModelBytes(manifest, activeController.signal, requestId);
+      // Re-check the posted manifest, including the pinned identity, before fetching any model bytes.
+      validateMangaPanelManifest(manifest);
       assertManifestGraph(manifest);
-      const loaded = await createSession(modelBytes);
+      progress(requestId, "loading", 0);
+      const loaded = await loadVerifiedSession(manifest, activeController.signal, requestId);
+      storageNote = loaded.storageNote;
       session = loaded.session;
       executionProvider = loaded.provider;
       fallbackReason = loaded.fallbackReason;
@@ -65,7 +70,7 @@ async function runInference(request: Extract<WorkerRequest, { type: "infer" }>):
     }
     const candidates = decodeRfdetrPanelTensors({ data: dets.data, dims: dets.dims }, { data: labels.data, dims: labels.dims });
     progress(requestId, "complete", 100);
-    scope.postMessage({ type: "result", requestId, candidates, provider: executionProvider!, fallbackReason });
+    scope.postMessage({ type: "result", requestId, candidates, provider: executionProvider!, fallbackReason, storageNote });
   } catch (cause) {
     if (!activeController.signal.aborted) {
       scope.postMessage({ type: "error", requestId, message: safeMessage(cause) });
@@ -85,38 +90,78 @@ function preprocess(bitmap: ImageBitmap, manifest: MangaPanelManifest): Float32A
   }
   const width = manifest.input.shape[3];
   const height = manifest.input.shape[2];
-  const canvas = new OffscreenCanvas(width, height);
-  const context = canvas.getContext("2d", { willReadFrequently: true });
-  if (!context) throw new Error("Could not create the inference preprocessing canvas.");
-  context.drawImage(bitmap, 0, 0, width, height);
-  const pixels = context.getImageData(0, 0, width, height).data;
+  const rgb = resizeLikePillowBilinear(bitmap, width, height);
   const tensor = new Float32Array(width * height * 3);
   const plane = width * height;
   const { mean, std } = manifest.input.preprocessing;
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const pixelIndex = (y * width + x) * 4;
-      const tensorIndex = y * width + x;
-      for (let channel = 0; channel < 3; channel += 1) {
-        tensor[channel * plane + tensorIndex] = (pixels[pixelIndex + channel] / 255 - mean[channel]) / std[channel];
-      }
+  for (let index = 0; index < plane; index += 1) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      tensor[channel * plane + index] = (rgb[index * 3 + channel] / 255 - mean[channel]) / std[channel];
     }
   }
   return tensor;
 }
 
-async function verifiedModelBytes(manifest: MangaPanelManifest, signal: AbortSignal, requestId: number): Promise<ArrayBuffer> {
+/**
+ * Pillow-exact BILINEAR stretch (Gate 2 contract) of the full-resolution decoded page. The page is
+ * read in row bands through a band-sized canvas, so no full-frame RGBA copy is held at once.
+ * The bitmap is created by decodeRawPageBitmap without color management and with unpremultiplied
+ * alpha; it is composited onto white here. 16-bit sources are reduced to 8-bit by the browser decoder
+ * (not controllable from JS; see the Gate 2 tolerance note).
+ */
+function resizeLikePillowBilinear(bitmap: ImageBitmap, outWidth: number, outHeight: number): Uint8Array {
+  const width = bitmap.width;
+  const height = bitmap.height;
+  const bandRows = Math.min(height, bandRowsFor(width, 4, precomputeCoefficients(height, outHeight).stride));
+  const canvas = new OffscreenCanvas(width, bandRows);
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) throw new Error("Could not create the inference preprocessing canvas.");
+  // 1:1 integer-offset copies only; disabling smoothing guarantees no resampling by the canvas.
+  context.imageSmoothingEnabled = false;
+  try {
+    return pilBilinearResizeRows({
+      width,
+      height,
+      channels: 4,
+      readRows(y, count) {
+        // Composite onto opaque white (Gate 2 alpha rule, like Python alpha_composite onto white then RGB).
+        // Opaque and fully transparent pixels are exact; partial alpha may differ by 1 level because canvas
+        // blending runs in premultiplied 8-bit.
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, width, count);
+        context.drawImage(bitmap, 0, y, width, count, 0, 0, width, count);
+        return context.getImageData(0, 0, width, count).data;
+      },
+    }, outWidth, outHeight, bandRows);
+  } finally {
+    // Release the band backing store immediately instead of waiting for GC.
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/**
+ * Returns model bytes whose size and SHA-256 match the manifest. SHA-256 verification is mandatory
+ * on both the cached and downloaded paths; CacheStorage failures only skip caching.
+ */
+/**
+ * Keeps the only reference to the verified model bytes inside this call, so they become unreachable
+ * as soon as ONNX Runtime has copied them into its WASM heap instead of living through inference.
+ */
+async function loadVerifiedSession(manifest: MangaPanelManifest, signal: AbortSignal, requestId: number) {
+  const verified = await verifiedModelBytes(manifest, signal, requestId);
+  const loaded = await createSession(verified.buffer);
+  return { ...loaded, storageNote: verified.storageNote };
+}
+
+async function verifiedModelBytes(manifest: MangaPanelManifest, signal: AbortSignal, requestId: number): Promise<{ buffer: ArrayBuffer; storageNote?: string }> {
   const url = localModelUrl(manifest, scope.location.origin);
-  const cache = await caches.open(MODEL_CACHE_NAME);
+  const { cache, note: openNote } = await openModelCache(typeof caches === "undefined" ? undefined : caches, MODEL_CACHE_NAME);
   const cacheKey = new URL(`/__verified_panel_model__/${manifest.source.sha256}`, scope.location.origin).href;
-  const cached = await cache.match(cacheKey);
+  const cached = await readVerifiedCachedModel(cache, cacheKey, manifest.source.size_bytes, manifest.source.sha256);
   if (cached) {
-    const buffer = await cached.arrayBuffer();
-    if (buffer.byteLength === manifest.source.size_bytes && await matchesSha256(buffer, manifest.source.sha256)) {
-      progress(requestId, "verified-cache", 100);
-      return buffer;
-    }
-    await cache.delete(cacheKey);
+    progress(requestId, "verified-cache", 100);
+    return { buffer: cached };
   }
 
   const response = await fetch(url, { signal, credentials: "same-origin", cache: "no-store" });
@@ -128,36 +173,28 @@ async function verifiedModelBytes(manifest: MangaPanelManifest, signal: AbortSig
   }
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Browser could not stream the Manga panel model download.");
-  const chunks: Uint8Array[] = [];
+  // Stream straight into one buffer of the pinned size: no chunk list plus contiguous copy.
+  const bytes = new Uint8Array(expectedBytes);
   let received = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (received + value.byteLength > expectedBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`Manga panel model exceeds its manifest size of ${expectedBytes} bytes.`);
+    }
+    bytes.set(value, received);
     received += value.byteLength;
-    if (received > expectedBytes) throw new Error(`Manga panel model exceeds its manifest size of ${expectedBytes} bytes.`);
-    chunks.push(value);
     progress(requestId, "downloading", Math.min(99, Math.round(received / expectedBytes * 100)));
   }
-  const bytes = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  const buffer = bytes.buffer;
-  if (buffer.byteLength !== expectedBytes) {
-    throw new Error(`Manga panel model size mismatch: expected ${expectedBytes} bytes, received ${buffer.byteLength}.`);
+  if (received !== expectedBytes) {
+    throw new Error(`Manga panel model size mismatch: expected ${expectedBytes} bytes, received ${received}.`);
   }
+  const buffer = bytes.buffer;
   if (!(await matchesSha256(buffer, manifest.source.sha256))) throw new Error("Manga panel model SHA-256 mismatch; the ONNX session was not created.");
-  await cache.put(cacheKey, new Response(buffer.slice(0), { headers: {
-    "Content-Type": "application/onnx",
-    "Content-Length": String(expectedBytes),
-  } }));
+  const storeNote = await storeVerifiedModel(cache, cacheKey, buffer, expectedBytes);
   progress(requestId, "verified", 100);
-  return buffer;
-}
-
-async function matchesSha256(buffer: ArrayBuffer, expected: string): Promise<boolean> {
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return hex === expected.toLowerCase();
+  return { buffer, storageNote: openNote ?? storeNote };
 }
 
 function assertManifestGraph(manifest: MangaPanelManifest): void {
@@ -170,8 +207,12 @@ function assertManifestGraph(manifest: MangaPanelManifest): void {
 }
 
 async function createSession(modelBytes: ArrayBuffer): Promise<{ session: InferenceSession; provider: "webgpu" | "wasm"; fallbackReason?: string }> {
-  const gpu = (scope.navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown | null> } }).gpu;
-  let reason = "WebGPU is not exposed in the inference worker; loaded the WASM session.";
+  const gpu = WEBGPU_EXECUTION_PROVIDER_ENABLED
+    ? (scope.navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown | null> } }).gpu
+    : undefined;
+  let reason: string | undefined = WEBGPU_EXECUTION_PROVIDER_ENABLED
+    ? "WebGPU is not exposed in the inference worker; loaded the WASM session."
+    : undefined;
   if (gpu) {
     try {
       const adapter = await gpu.requestAdapter();

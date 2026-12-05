@@ -1,5 +1,7 @@
 # Model I/O Contract
 
+> **Historical Phase 1 record.** This document describes the Phase 1 YOLO11n-seg COCO proof-of-concept export: `[1,3,640,640]` letterbox input and 80 COCO classes. It is kept as written. It does not describe the current browser panel model, `forkger/manga-panel-rfdetr`, which uses `[1,3,576,576]` stretch-resize input and ImageNet mean/std normalization. For that model, see [MODEL_MANIFEST_SPEC.md](../phase-2/MODEL_MANIFEST_SPEC.md) and the manifest [`frontend/public/models/manga-panel-rfdetr.v1.json`](../../../frontend/public/models/manga-panel-rfdetr.v1.json).
+
 ## Intended input
 
 | Field | Value | Evidence |
