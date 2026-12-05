@@ -1,6 +1,6 @@
 # Security Review: Browser Inference Candidate
 
-**Status:** Read-only review findings and confirmed code controls are documented. No security pass is granted; legal review and release approval remain pending.
+**Status:** Read-only review findings and confirmed code controls are documented. The fixes for the findings were independently re-verified. The security engineer stated that Gate 6 can close on the security side; residual risks are listed below. Formal legal review was waived by the project owner (2026-12-05). Release approval remains pending.
 
 [Documentation index](../../README.md) · [Phase 2 status and gates](./PHASE_2_COMPLETION_REPORT.md)
 
@@ -33,4 +33,4 @@ The backend route, frontend request-builder, and App source use the architect-ap
 
 ## Findings and disposition
 
-Confirmed controls do not close residual risks. Independent model provenance/license review, rights and attribution approval, client-claimed provenance limitations, model-byte buffering/cache memory budgeting, unauthenticated all-interface exposure, and independent npm audit evidence remain open. No security pass, privacy guarantee, local-only processing claim, or release recommendation is made. Legal review and release approval remain **pending**.
+Confirmed controls do not close residual risks. Independent model provenance/license review, rights and attribution approval, client-claimed provenance limitations, model-byte buffering/cache memory budgeting, unauthenticated all-interface exposure, and independent npm audit evidence remain open. No security pass, privacy guarantee, local-only processing claim, or release recommendation is made. Formal legal review was waived by the project owner (2026-12-05). Release approval remains **pending**.

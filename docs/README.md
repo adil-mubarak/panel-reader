@@ -39,7 +39,7 @@ Use this page to find project guidance and the audit and browser-inference migra
 
 ## Phase 2 — Browser inference production integration
 
-**Status:** Implementation is in progress. The system architect approved the provider as reversible and opt-in, but withheld Phase 2 closure and release approval. See the [Phase 2 completion report](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md) first.
+**Status:** The implementation is complete, and all six release gates have been measured. Gates 1, 2, 5 and 6 are met, gate 3 (quality) is partially met, and gate 4 (performance) is not met. Release approval is not granted, and browser inference remains an experimental opt-in. See the [Phase 2 completion report](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md) first.
 
 ### Design and contracts
 
@@ -52,9 +52,10 @@ Use this page to find project guidance and the audit and browser-inference migra
 
 - [Frontend tests and historical synthetic Python/browser parity](./phases/phase-2/FRONTEND_TEST_REPORT.md) (current parity results are in the [model manifest specification](./phases/phase-2/MODEL_MANIFEST_SPEC.md#parity-evidence-gate-2))
 - [Backend compatibility](./phases/phase-2/BACKEND_COMPATIBILITY_REPORT.md)
+- [Manga quality evaluation (gate 3)](./phases/phase-2/QUALITY_REPORT.md)
 - [Performance measurements](./phases/phase-2/PERFORMANCE_REPORT.md)
 - [Read-only security review](./phases/phase-2/SECURITY_REVIEW.md)
-- [Phase 2 completion report and open gates](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md)
+- [Phase 2 completion report and gate decisions](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md)
 
 ## Other engineering plans and handoffs
 

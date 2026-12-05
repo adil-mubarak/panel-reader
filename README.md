@@ -26,7 +26,7 @@ See the [documentation index](./docs/README.md) for project guidance and the Pha
 
 ### Candidate and artifact
 
-The architect-approved candidate for the in-progress, opt-in browser inference path is `forkger/manga-panel-rfdetr`. Its model card describes a Manga-only, box-only detector of approximately 121 MB, under Apache-2.0, with Manga109-s attribution. In the recorded fetch, `make browser-model` installed the model plus upstream `LICENSE` and `NOTICE`; the ONNX file measured 120,592,688 bytes and SHA-256 matched `38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29`. The model binary is ignored/generated rather than committed. Follow the model card's attribution requirements before any redistribution. [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) lists the license and attribution for the model, the Manga109-s training data, RF-DETR, and ONNX Runtime Web. Legal review of these items is pending.
+The architect-approved candidate for the in-progress, opt-in browser inference path is `forkger/manga-panel-rfdetr`. Its model card describes a Manga-only, box-only detector of approximately 121 MB, under Apache-2.0, with Manga109-s attribution. In the recorded fetch, `make browser-model` installed the model plus upstream `LICENSE` and `NOTICE`; the ONNX file measured 120,592,688 bytes and SHA-256 matched `38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29`. The model binary is ignored/generated rather than committed. Follow the model card's attribution requirements before any redistribution. [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) lists the license and attribution for the model, the Manga109-s training data, RF-DETR, and ONNX Runtime Web. The project owner waived formal legal review of these items on 2026-12-05.
 
 ### Current scope
 
@@ -42,7 +42,7 @@ Browser inference is opt-in for Manga; server detection remains the default when
 
 ### Open release gates
 
-Integrated reader flow and accessibility, authorized representative quality, supported-device performance, legal review, and release approval remain pending. Model download is optional and does not enable browser inference by itself. See [Phase 2 completion](./docs/phases/phase-2/PHASE_2_COMPLETION_REPORT.md) and the [documentation index](./docs/README.md) for current status and evidence.
+All six gates have been measured, and release approval is not granted. On one openly licensed Manga title, the model scored precision 0.969, recall 1.000 and F1 0.984 (the structural detector scored F1 0.424). The evaluation set is too narrow for release: one title, with AI-produced labels. Measured on Linux Chromium only, warm detection takes about 5.5 s per page, which is within the proposed budget. Cold first-run initialisation, at about 21 s p95, exceeds the proposed 15 s, and peak memory is about 1 GB. Windows, macOS and Firefox are unmeasured. See the [quality report](./docs/phases/phase-2/QUALITY_REPORT.md) and the [performance report](./docs/phases/phase-2/PERFORMANCE_REPORT.md). Model download is optional and does not enable browser inference by itself. See [Phase 2 completion](./docs/phases/phase-2/PHASE_2_COMPLETION_REPORT.md) and the [documentation index](./docs/README.md) for current status and evidence.
 
 ### Download the model
 
