@@ -1,51 +1,60 @@
 # Phase 2 Completion Report
 
-**Status:** In progress; completion and release approval are pending.
+**Status (2026-12-05):** The Phase 2 engineering work is complete, and every release gate has been measured.
+- Four gates are met: 1 (licensing), 2 (parity), 5 (integration) and 6 (security).
+- Gate 3 (quality) is **partially met**, and gate 4 (performance) is **not met**.
+- **Release approval is not granted.** Browser inference remains an experimental, opt-in Manga feature; server detection remains the default.
+- All thresholds are the architect's **proposed** criteria. The project owner has not yet adopted them as release criteria.
 
 [Documentation index](../../README.md)
 
-## Scope decision
+## Scope
 
-The architect-approved candidate is `forkger/manga-panel-rfdetr`, described by its model card as Manga-only, box-only, approximately 121 MB, Apache-2.0, with Manga109-s attribution. Browser inference is opt-in, with server detection as the default unless the browser provider was previously selected. This candidate selection is not a model release, production integration, quality approval, or device-support decision.
+- **Model:** `forkger/manga-panel-rfdetr` at revision `0f3e11d`: Manga-only, box-only, Apache-2.0 with Manga109-s attribution.
+- **Artifact:** ONNX, 120,592,688 B, SHA-256 `38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29`. It is pinned in the frontend and in Go, and is not committed.
+- **Runtime:** ONNX Runtime Web 1.31.1, WASM only. WebGPU is disabled until it is measured.
+- **Availability:** opt-in per user, with the server as the default. Phones and tablets are unsupported.
 
-## Deliverables and evidence status
+## Gate decisions
 
-| Deliverable | Current status |
-|---|---|
-| Browser implementation report | Worker/decoder/request modules and opt-in App/editor/Go route path are present; frontend contract tests/build and one Chromium worker smoke ran, while integrated-reader execution remains pending |
-| Model manifest specification | Fetch succeeded; 120,592,688-byte artifact SHA-256 verified; one synthetic fixture passed browser/Python box-parity thresholds; representative validation and rights review pending |
-| Frame provenance specification | Go route records detected source, confidence, and pinned model version; end-to-end provenance validation pending |
-| Updated API documentation | Go endpoint, frontend builder, and App source use architect-approved top-level body; end-to-end execution pending |
-| Frontend test report | Inference contract tests and build passed; integrated-reader verification remains pending; Chromium worker smoke recorded |
-| Backend compatibility report | `GOCACHE=/tmp/panel-reader-go-cache make test` passed with exit code 0, including route tests; frontend end-to-end integration pending |
-| Performance report | Chromium WASM worker benchmark recorded on one synthetic fixture/host; representative-device and quality evidence pending |
-| Security review | Read-only code review and findings are documented; independent legal review, adversarial verification, and release approval remain pending |
-| Phase 2 completion report | Open; completion gates not met |
-| README setup/support notes | Candidate, opt-in/server-default behavior, and smoke evidence documented |
+| # | Gate | Decision | Evidence |
+|---|---|---|---|
+| 1 | Model artifact, license and attribution | **Met** | Size and hash verified. Upstream `LICENSE`/`NOTICE` are fetched with hash pins. The UI credits the model, and `THIRD_PARTY_NOTICES` is served at `/THIRD_PARTY_NOTICES.txt`. Formal legal review was **waived by the project owner** (2026-12-05); see [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md). |
+| 2 | Browser/Python parity | **Met** | A Pillow-exact BILINEAR resampler runs in the worker. On real pages in Chromium 155, the worker matched the Python reference on 277/277 candidates over 59 pages (29 LTR Western comic, 30 Manga), with minimum matched-pair IoU 0.99994, a bit-exact tensor, and identical reading order. All 17 edge fixtures agreed. Unsupported inputs (EXIF/eXIf orientation ≠ 1, CMYK, aspect > 2.0) are rejected with 422. See [MODEL_MANIFEST_SPEC.md](./MODEL_MANIFEST_SPEC.md#parity-evidence-gate-2). |
+| 3 | Manga detection quality | **Partially met** | On Vol 1 clear pages: precision 0.969, recall 1.000, F1 0.984 [95% CI 0.963–0.997], matched IoU 0.975, no-edit rate 0.882. The structural server detector scored F1 0.424 on the same pages. Every measured metric is above its proposed minimum. **Not met:** the evaluation set is a single title (the proposed set needs at least 5 titles and 3 artists); the ground truth is AI-labeled with no human audit, and labeler count agreement was 87% (target 95%); reading order was not measured. See [QUALITY_REPORT.md](./QUALITY_REPORT.md). |
+| 4 | Performance and devices | **Not met** | Linux Chromium only, on a noisy host. Within the proposal: warm per-page p50/p95 of 5.46/7.09 s, download 115 MiB, 0 failures, cancel under 1 ms. **Over the proposal:** cold initialisation p95 is 21.4 s (budget 15 s). **Borderline:** peak RSS delta is 915–1,005 MiB against a 1.0 GiB limit (the target is 768 MiB), and PSS exceeds 1 GiB. **Not covered:** Windows/macOS Chrome, Firefox, a min-spec device, and WebGPU. See [PERFORMANCE_REPORT.md](./PERFORMANCE_REPORT.md). |
+| 5 | Integration | **Met** | QA ran the integrated browser journey: opt-in with the server as default, the approved request schema, revision and manual-frame semantics, persistence, the "Full page" label on frameless pages, and clamped rectangle placement. Contract tests are in Go and the frontend; see [FRONTEND_TEST_REPORT.md](./FRONTEND_TEST_REPORT.md) and [BACKEND_COMPATIBILITY_REPORT.md](./BACKEND_COMPATIBILITY_REPORT.md). |
+| 6 | Security and privacy | **Met** (security engineer: "Gate 6 can close on the security side") | Host allowlist (421), exact Origin allowlist (403), JSON Content-Type (415), and nosniff. Limits of 60 MP and 65,535 px, with fail-closed PDF checks. Strict validation of browser candidates. Bounded JPEG EXIF / PNG eXIf readers. A pinned model identity, a 120 s deadline, and a production CSP. Each fix was independently re-verified. Residual risks are listed below and in [SECURITY_REVIEW.md](./SECURITY_REVIEW.md). |
 
-## Verification evidence recorded
+## Verification recorded
 
-- `GOCACHE=/tmp/panel-reader-go-cache make test` — **passed, exit code 0**. The Make target runs `go -C backend test ./...`, including the browser-detection route tests.
-- `PYTHONPATH=ai-service /tmp/panel-reader-phase1-venv/bin/python -B -m unittest discover -s ai-service/tests -v` — **41 passed**. The isolated environment used repository-pinned FastAPI 0.116.1 and google-genai 3.6.1. No repository dependency files were changed.
-- ONNX Runtime Web 1.31.1 WASM CPU under Node.js 26.12.0 loaded the model and returned input/output names and shapes. This metadata smoke is not Chromium/browser inference or a performance measurement.
-- The actual ONNX CPU Python smoke on one generated 1000x1500 synthetic Manga-like page returned four panel candidates. A Chromium worker run on the same fixture also returned four candidates; see [FRONTEND_TEST_REPORT.md](./FRONTEND_TEST_REPORT.md) for the box-parity measurements. This is not representative quality evidence.
-- Chromium 155.0.8059.84 on Linux x86_64 with an Intel i7-8650U/8 logical CPUs ran the actual `MangaInferenceWorker` on the checked-in synthetic 1000x1500 fixture (`manga_rtl_four_panels.png`, 5,748 bytes, SHA-256 `674fd1c85aeb385014da884c75da8baaca9821c83248085dc3863d226a485772`). The verified model was 120,592,688 bytes with SHA-256 `38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29`. WebGPU returned no adapter; the run used WASM CPU. Cold request was 11,986.3 ms; acquisition/hash/cache 1,088.6 ms; session setup 3,761.9 ms; preprocessing 95.5 ms; inference/decode 7,015.5 ms. Five warmups had p50/p95 5,040.9/5,406.4 ms; 30 sequential runs had p50/p95 5,478.1/6,583.9 ms (range 4,475.6–7,017.9 ms). Chromium process-tree RSS delta was 935,560 KiB (~914 MiB), peak 1,894,576 KiB. Shared mappings may be double-counted; host swap pressure and Vite hot reload made the run noisy. This is a worker smoke/benchmark only, not integrated-reader verification, WebGPU evidence, representative quality evidence, or a supported-device performance result.
-- `cd frontend && npm run test:inference` and `cd frontend && npm run build` passed. These verify the frontend inference contract suite and production build, not the integrated App/editor journey or accessibility.
-- Setup/security facts recorded from current configuration: Go listens on `127.0.0.1:8080` by default; deliberate `PANEL_READER_ADDR=:8080` exposure is unauthenticated. Page image responses set `Cache-Control: private, max-age=31536000, immutable`. Vite is pinned to 8.4.1 and binds `127.0.0.1:5173`. Frontend direct dependencies match the pinned lockfile versions. `npm install --package-lock-only --ignore-scripts --offline` reported 0 vulnerabilities; an independent audit endpoint query was unavailable because registry DNS resolution failed.
+Run after the final code change on 2026-12-05:
+- `cd backend && go test ./...`: passed.
+- `cd frontend && npm run test:inference`: 72/72 passed.
+- `cd frontend && npm run build`: passed.
+- `cd ai-service && python -m unittest discover -s tests` (Phase 1 venv): 65/65 passed.
+- `python -m unittest discover -s scripts/tests`: 8/8 passed.
 
-## Release gates
+CI does not run on `feat/deploy` pushes, because it triggers only on pushes to `main` and on pull requests.
 
-Release approval remains **pending** until all of the following have evidence and owner approval:
+## Residual risks and known limitations
 
-1. Exact model artifact, manifest, digest, provenance, license, and attribution are verified. Artifact size/hash and upstream `LICENSE`/`NOTICE` fetch are recorded; provenance/legal review remains open.
-2. Preprocessing/output parity is measured against a reference implementation on authorized representative pages; one synthetic fixture passed the recorded box-parity thresholds.
-3. Manga detection quality is evaluated on authorized representative data with agreed metrics and thresholds.
-4. Supported browsers/devices, WASM/WebGPU behavior, latency, memory, download size, and fallback are measured against approved budgets. The single-host Chromium/WASM result is preliminary; WebGPU did not provide an adapter and representative device coverage remains open.
-5. Frontend and backend integration tests confirm server-default/opt-in behavior, approved request-schema conformance, validation, revision/manual-frame semantics, persistence, and existing provider compatibility.
-6. Security/privacy review closes model delivery, image-data flow, resource limits, and browser-originated candidate risks.
+- **Limited quality evidence.** Quality evidence covers one Manga title. Western comics (LTR) and webtoons have no quality evidence for this model. The model is offered for Manga only.
+- **Pages without panels.** On cover and back pages, the model returns one high-confidence box instead of zero frames.
+- **Cold first run.** The first run downloads about 121 MB, and cold initialisation took 14–21 s on the test host. The UI discloses the size.
+- **Memory.** Peak memory is about 1 GB. Memory retained after a cancel (S7) is unproven, and the memory reduction from the worker changes is design-level only.
+- **Client-reported provenance.** Browser candidates are client-reported. Go validates their shape, confidence, and size, and the pinned model identity, but it cannot prove they came from the model.
+- **Node version.** The frontend tests need Node ≥ 22.18, for type stripping.
+- **External font request.** The production page loads Google Fonts, which is an external request.
+- **No authentication.** The API has none; keep it on loopback (see the README).
 
-Go, Python, and frontend inference contract/build tests and Chromium worker execution are recorded as passed/run. Box parity was measured on one synthetic fixture; representative parity/quality evaluation, the integrated-reader browser journey, and representative browser/device performance coverage remain **pending**. One Chromium worker run and preliminary performance measurements do not satisfy those release gates. A model-card statement, source-code presence, test pass, or synthetic smoke alone does not establish release readiness.
+## Remaining work before release approval
+
+1. The owner adopts, or revises, the proposed gate thresholds.
+2. **Gate 3.** Add at least 4 more Manga titles from different artists, under authorised licenses. Get a human audit of a sample of the ground truth. Add reading-order labels.
+3. **Gate 4.** Measure on Windows or macOS Chrome, Firefox and a min-spec device. Reduce cold initialisation (for example, by streaming the hash, or by caching after the first verification) or relax its budget. Confirm which memory metric the budget uses.
+4. Decide the expected behaviour on non-panel pages.
 
 ## Completion decision
 
-Phase 2 is not complete. The Go test target, AI-service Python suite, frontend inference contract tests, and frontend build passed as recorded above. The model ran in Python and in the Chromium worker on one checked-in synthetic fixture, with close box parity on that input. The Chromium measurement is noisy and host-specific; these results do not establish integrated frontend correctness, representative quality, or supported-device performance. The current documentation records these gaps and does not claim production readiness. Change the status only after the listed gates are closed and release approval is recorded.
+The Phase 2 implementation, verification and documentation are complete. Phase 2 **release approval is not granted**, because gates 3 and 4 do not meet the proposed criteria. Browser inference ships only as an experimental opt-in.
