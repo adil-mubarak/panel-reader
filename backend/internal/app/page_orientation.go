@@ -176,6 +176,27 @@ func pngOrientation(header []byte) (int, error) {
 	return 0, errOrientationUnverifiable
 }
 
+// pageOrientationFromHeader returns the EXIF orientation (1..8) of a page from
+// its leading bytes (at most maxOrientationScanBytes), sniffing the format
+// from magic bytes: JPEG APP1 Exif, PNG eXIf, and GIF (always 1). It returns 0
+// when the format is unknown or the orientation cannot be verified.
+func pageOrientationFromHeader(header []byte) int {
+	var orientation int
+	var err error
+	switch {
+	case bytes.HasPrefix(header, []byte{0xFF, 0xD8}):
+		orientation, err = jpegOrientation(header)
+	case bytes.HasPrefix(header, pngSignature):
+		orientation, err = pngOrientation(header)
+	case bytes.HasPrefix(header, []byte("GIF87a")), bytes.HasPrefix(header, []byte("GIF89a")):
+		orientation = 1
+	}
+	if err != nil {
+		return 0
+	}
+	return orientation
+}
+
 // checkBrowserInferencePageFile enforces the browser-inference raster rules on
 // a stored page file: EXIF orientation (JPEG APP1 or PNG eXIf; GIF has none)
 // must be 1 and the color model must not be CMYK. It reads at
