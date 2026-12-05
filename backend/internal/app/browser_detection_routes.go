@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,16 @@ const (
 	browserDetectionModelSHA256   = "38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29"
 	browserDetectionModelVersion  = "browser/" + browserDetectionModelID + "@" + browserDetectionModelRevision + "+sha256:" + browserDetectionModelSHA256
 	browserDetectionMaxCandidates = 300
+	// browserDetectionMinConfidence matches the manifest/decoder panel threshold;
+	// the browser decoder never emits candidates below it.
+	browserDetectionMinConfidence = 0.4
+	// browserDetectionMinSidePixels is the smallest accepted candidate side, in
+	// stored page pixels.
+	browserDetectionMinSidePixels = 1.0
+	// browserDetectionMaxAspect is the largest accepted max(w/h, h/w) of the
+	// stored page; wider or taller pages would be stretched too far by the
+	// square model input.
+	browserDetectionMaxAspect = 2.0
 )
 
 type browserDetectionCandidate struct {
@@ -36,6 +47,69 @@ type browserDetectionRequest struct {
 	ModelRevision   string                      `json:"modelRevision"`
 	ModelSHA256     string                      `json:"modelSha256"`
 	Candidates      []browserDetectionCandidate `json:"candidates"`
+}
+
+// decodeStrict decodes exactly one JSON object with no unknown fields. Custom
+// UnmarshalJSON methods do not inherit the caller's DisallowUnknownFields, so
+// the request types below enforce it themselves.
+func decodeStrict(data []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return errors.New("unexpected trailing JSON")
+	}
+	return nil
+}
+
+var errMissingBrowserDetectionField = errors.New("browser detection field is missing or null")
+
+// UnmarshalJSON requires every candidate key, so an omitted confidence or
+// coordinate is rejected instead of silently becoming zero.
+func (c *browserDetectionCandidate) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		X          *float64 `json:"x"`
+		Y          *float64 `json:"y"`
+		Width      *float64 `json:"width"`
+		Height     *float64 `json:"height"`
+		Confidence *float64 `json:"confidence"`
+	}
+	if err := decodeStrict(data, &wire); err != nil {
+		return err
+	}
+	if wire.X == nil || wire.Y == nil || wire.Width == nil || wire.Height == nil || wire.Confidence == nil {
+		return errMissingBrowserDetectionField
+	}
+	*c = browserDetectionCandidate{X: *wire.X, Y: *wire.Y, Width: *wire.Width, Height: *wire.Height, Confidence: *wire.Confidence}
+	return nil
+}
+
+// UnmarshalJSON requires every top-level key of the approved request body.
+func (r *browserDetectionRequest) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Revision        *int                         `json:"revision"`
+		ImageWidth      *int                         `json:"imageWidth"`
+		ImageHeight     *int                         `json:"imageHeight"`
+		CoordinateSpace *string                      `json:"coordinateSpace"`
+		ModelID         *string                      `json:"modelId"`
+		ModelRevision   *string                      `json:"modelRevision"`
+		ModelSHA256     *string                      `json:"modelSha256"`
+		Candidates      *[]browserDetectionCandidate `json:"candidates"`
+	}
+	if err := decodeStrict(data, &wire); err != nil {
+		return err
+	}
+	if wire.Revision == nil || wire.ImageWidth == nil || wire.ImageHeight == nil || wire.CoordinateSpace == nil ||
+		wire.ModelID == nil || wire.ModelRevision == nil || wire.ModelSHA256 == nil || wire.Candidates == nil || *wire.Candidates == nil {
+		return errMissingBrowserDetectionField
+	}
+	*r = browserDetectionRequest{
+		Revision: *wire.Revision, ImageWidth: *wire.ImageWidth, ImageHeight: *wire.ImageHeight, CoordinateSpace: *wire.CoordinateSpace,
+		ModelID: *wire.ModelID, ModelRevision: *wire.ModelRevision, ModelSHA256: *wire.ModelSHA256, Candidates: *wire.Candidates,
+	}
+	return nil
 }
 
 func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
@@ -62,8 +136,9 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 		if !finite(candidate.X, candidate.Y, candidate.Width, candidate.Height, candidate.Confidence) ||
 			candidate.X < 0 || candidate.Y < 0 || candidate.Width <= 0 || candidate.Height <= 0 ||
 			candidate.X+candidate.Width > 1 || candidate.Y+candidate.Height > 1 ||
-			candidate.Confidence < 0 || candidate.Confidence > 1 {
-			writeError(w, http.StatusBadRequest, "invalid_detection", "Candidate geometry and confidence must be finite and within normalized page bounds.")
+			candidate.Confidence < browserDetectionMinConfidence || candidate.Confidence > 1 ||
+			candidate.Width*float64(request.ImageWidth) < browserDetectionMinSidePixels || candidate.Height*float64(request.ImageHeight) < browserDetectionMinSidePixels {
+			writeError(w, http.StatusBadRequest, "invalid_detection", "Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between 0.4 and 1.")
 			return
 		}
 	}
@@ -77,9 +152,9 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 
 	var pageID int64
 	var revision, width, height int
-	var contentType, direction string
-	err = tx.QueryRowContext(r.Context(), `SELECT p.id,p.revision,p.width,p.height,c.content_type,c.reading_direction FROM pages p JOIN comics c ON c.id=p.comic_id WHERE p.comic_id=? AND p.number=?`, chi.URLParam(r, "comicID"), number).
-		Scan(&pageID, &revision, &width, &height, &contentType, &direction)
+	var contentType, direction, imagePath string
+	err = tx.QueryRowContext(r.Context(), `SELECT p.id,p.revision,p.width,p.height,p.image_path,c.content_type,c.reading_direction FROM pages p JOIN comics c ON c.id=p.comic_id WHERE p.comic_id=? AND p.number=?`, chi.URLParam(r, "comicID"), number).
+		Scan(&pageID, &revision, &width, &height, &imagePath, &contentType, &direction)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not_found", "Page not found.")
 		return
@@ -90,6 +165,9 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 	}
 	if contentType != "manga" {
 		writeError(w, http.StatusBadRequest, "invalid_content_type", "Browser detection is only supported for manga pages.")
+		return
+	}
+	if !a.checkBrowserInferencePage(w, imagePath, width, height) {
 		return
 	}
 	if request.ImageWidth != width || request.ImageHeight != height {
@@ -151,4 +229,31 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, framesResponse{Revision: revision + 1, Frames: frames, ReviewStatus: reviewStatusForReport(report), DetectionReport: report})
+}
+
+// checkBrowserInferencePage applies the browser-inference raster rules to the
+// stored page and writes a 422 (or 500 for unreadable storage) when the page is
+// not eligible. Stored dimensions are trusted; the file is read for EXIF
+// orientation and color model because neither is recorded at import.
+func (a *App) checkBrowserInferencePage(w http.ResponseWriter, imagePath string, width, height int) bool {
+	if width <= 0 || height <= 0 || float64(max(width, height))/float64(min(width, height)) > browserDetectionMaxAspect {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported_aspect", "On-device detection supports pages up to a 2:1 aspect ratio; use server detection for this page.")
+		return false
+	}
+	path, err := a.safeStoredPath(imagePath)
+	if err == nil {
+		err = checkBrowserInferencePageFile(path)
+	}
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, errUnsupportedOrientation), errors.Is(err, errOrientationUnverifiable):
+		writeError(w, http.StatusUnprocessableEntity, "unsupported_orientation", "On-device detection does not support rotated or flipped pages (EXIF orientation); use server detection for this page.")
+	case errors.Is(err, errUnsupportedColorModel):
+		writeError(w, http.StatusUnprocessableEntity, "unsupported_color_model", "On-device detection does not support CMYK pages; use server detection for this page.")
+	default:
+		a.logger.Error("browser detection page check failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "storage_error", "Could not read the stored page image.")
+	}
+	return false
 }

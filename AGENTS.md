@@ -25,6 +25,7 @@ The root `README.md` is the primary project overview. Inspect it and the impleme
 - `ai-service/*.py`: training, validation, dataset normalization, and export preparation tools.
 - `compose*.yaml`, `Makefile`, `.env.example`: local development and AI-service orchestration.
 - `.codex/agents/`: repository-scoped Codex specialist agent definitions.
+- `.claude/agents/`: Claude Code subagent mirrors of the Codex specialists (see `docs/team/AGENT_TEAM.md`).
 
 The Go backend is the trusted owner of persisted comic data and validates external detector responses before accepting detections. Keep API and geometry contracts consistent across frontend, backend, and AI service.
 
@@ -54,7 +55,7 @@ The Go backend is the trusted owner of persisted comic data and validates extern
 - Run checks that cover the change and report the exact commands and results. Do not claim tests passed unless they were executed successfully.
 - Backend suite: `make test` or `cd backend && go test ./...`.
 - Frontend production/type build: `cd frontend && npm run build`.
-- Python suite: `python -m unittest discover -s ai-service/tests` from the repository root when Python dependencies are available.
+- Python suite: `cd ai-service && python -m unittest discover -s tests` (as CI runs it), or `PYTHONPATH=ai-service python -m unittest discover -s ai-service/tests` from the repository root, when Python dependencies are available. Running discovery from the root without `PYTHONPATH` fails with import errors.
 - For image detection or geometry changes, add or update focused regression tests and report any image datasets or cases not covered.
 - If a check fails before the change or for an unrelated environment reason, report that baseline/limitation; do not disguise or silently repair unrelated failures.
 - Do not weaken tests to make a change pass. Do not run expensive model training or download model weights unless explicitly requested.

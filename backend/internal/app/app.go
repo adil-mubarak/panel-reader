@@ -45,6 +45,12 @@ type Config struct {
 	DetectionMinCoverage           float64
 	DetectionMaxOverlap            float64
 	DetectionPolygonRectangularity float64
+	// AllowedHosts lists extra hostnames (any port) accepted in the Host and
+	// Origin headers in addition to the loopback names.
+	AllowedHosts []string
+	// AllowedOrigins lists extra browser origins (scheme://host[:port]) that may
+	// send mutating requests, in addition to the local Vite frontend origins.
+	AllowedOrigins []string
 }
 
 type App struct {
@@ -366,24 +372,24 @@ func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
 
 func (a *App) Handler() http.Handler {
 	r := chi.NewRouter()
-	r.Use(a.recoverer, a.requestLog, cors)
+	r.Use(a.recoverer, a.requestLog, a.requestGuard, cors)
 	r.Get("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.Post("/api/v1/comics", a.uploadComic)
 	r.Get("/api/v1/comics", a.listComics)
 	r.Get("/api/v1/comics/{comicID}", a.getComic)
-	r.Put("/api/v1/comics/{comicID}", a.putComic)
+	r.With(requireJSON).Put("/api/v1/comics/{comicID}", a.putComic)
 	r.Delete("/api/v1/comics/{comicID}", a.deleteComic)
 	r.Get("/api/v1/comics/{comicID}/progress", a.getProgress)
-	r.Put("/api/v1/comics/{comicID}/progress", a.putProgress)
+	r.With(requireJSON).Put("/api/v1/comics/{comicID}/progress", a.putProgress)
 	r.Get("/api/v1/comics/{comicID}/pages", a.listPages)
 	r.Post("/api/v1/comics/{comicID}/detect", a.detectComic)
 	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/detect", a.detectPage)
-	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/browser-detection", a.submitBrowserDetection)
-	r.Put("/api/v1/comics/{comicID}/pages/{pageNumber}/panels", a.replacePanels)
+	r.With(requireJSON).Post("/api/v1/comics/{comicID}/pages/{pageNumber}/browser-detection", a.submitBrowserDetection)
+	r.With(requireJSON).Put("/api/v1/comics/{comicID}/pages/{pageNumber}/panels", a.replacePanels)
 	r.Get("/api/v1/comics/{comicID}/pages/{pageNumber}/frames", a.getFrames)
-	r.Put("/api/v1/comics/{comicID}/pages/{pageNumber}/frames", a.replaceFrames)
+	r.With(requireJSON).Put("/api/v1/comics/{comicID}/pages/{pageNumber}/frames", a.replaceFrames)
 	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/frames/full-page", a.addFullPageFrame)
 	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/approve", a.approvePage)
 	r.Post("/api/v1/comics/{comicID}/pages/{pageNumber}/unapprove", a.unapprovePage)
@@ -561,7 +567,7 @@ func importDeadlineError(phase string) error {
 func (a *App) failComic(id string, cause error) {
 	message := cause.Error()
 	if errors.Is(cause, errPDFRendererUnavailable) {
-		message = "PDF support requires pdftocairo from the poppler-utils package."
+		message = "PDF support requires pdftocairo and pdfinfo from the poppler-utils package."
 	}
 	if _, err := a.db.Exec(`UPDATE comics SET status='failed',phase='failed',error_message=? WHERE id=?`, message, id); err != nil {
 		a.logger.Error("persist comic failure", "comic_id", id, "error", err)
@@ -665,6 +671,9 @@ func (a *App) extractCBZProgress(archivePath, destination, comicID string, progr
 		imageFile.Close()
 		if err != nil {
 			return nil, fmt.Errorf("%s is not a valid image", entry.Name)
+		}
+		if err := checkPageDimensions(entry.Name, cfg.Width, cfg.Height); err != nil {
+			return nil, err
 		}
 		mediaType := map[string]string{"jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif"}[format]
 		if mediaType == "" {
@@ -1281,6 +1290,7 @@ func randomID() (string, error) {
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }

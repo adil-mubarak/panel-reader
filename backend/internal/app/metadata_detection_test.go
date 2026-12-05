@@ -114,7 +114,7 @@ func TestComicMetadataUpdatePreservesManualAndReordersDetected(t *testing.T) {
 	}
 	body, _ := json.Marshal(putComicRequest{ContentType: "manga"})
 	response := httptest.NewRecorder()
-	a.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/v1/comics/c", bytes.NewReader(body)))
+	a.Handler().ServeHTTP(response, newLocalRequest(http.MethodPut, "/api/v1/comics/c", bytes.NewReader(body)))
 	if response.Code != http.StatusOK {
 		t.Fatalf("PUT = %d %s", response.Code, response.Body.String())
 	}

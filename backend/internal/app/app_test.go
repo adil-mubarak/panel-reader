@@ -146,7 +146,7 @@ func TestUploadComicAndReadPages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/comics", &requestBody)
+	request := newLocalRequest(http.MethodPost, "/api/v1/comics", &requestBody)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 	response := httptest.NewRecorder()
 	a.Handler().ServeHTTP(response, request)
@@ -169,7 +169,7 @@ func TestUploadComicAndReadPages(t *testing.T) {
 	}
 
 	pagesResponse := httptest.NewRecorder()
-	a.Handler().ServeHTTP(pagesResponse, httptest.NewRequest(http.MethodGet, "/api/v1/comics/"+comic.ID+"/pages", nil))
+	a.Handler().ServeHTTP(pagesResponse, newLocalRequest(http.MethodGet, "/api/v1/comics/"+comic.ID+"/pages", nil))
 	if pagesResponse.Code != http.StatusOK {
 		t.Fatalf("pages status = %d", pagesResponse.Code)
 	}
@@ -191,7 +191,7 @@ func TestUploadComicAndReadPages(t *testing.T) {
 
 	invalidBody := bytes.NewBufferString(`[{"order":0,"x":0,"y":0,"width":1,"height":0.6,"source":"manual"},{"order":0,"x":0,"y":0.4,"width":1,"height":0.6,"source":"manual"}]`)
 	invalidResponse := httptest.NewRecorder()
-	a.Handler().ServeHTTP(invalidResponse, httptest.NewRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/panels", invalidBody))
+	a.Handler().ServeHTTP(invalidResponse, newLocalRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/panels", invalidBody))
 	if invalidResponse.Code != http.StatusBadRequest {
 		t.Fatalf("invalid panels status = %d, body = %s", invalidResponse.Code, invalidResponse.Body.String())
 	}
@@ -211,7 +211,7 @@ func TestUploadComicAndReadPages(t *testing.T) {
 	polygon.Polygon = []Point{{X: 0.1, Y: 0.1}, {X: 0.9, Y: 0.1}, {X: 0.5, Y: 0.9}}
 	putBody, _ := json.Marshal(replaceFramesRequest{Revision: 0, Frames: []Panel{polygon}})
 	putResponse := httptest.NewRecorder()
-	a.Handler().ServeHTTP(putResponse, httptest.NewRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/frames", bytes.NewReader(putBody)))
+	a.Handler().ServeHTTP(putResponse, newLocalRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/frames", bytes.NewReader(putBody)))
 	if putResponse.Code != http.StatusOK {
 		t.Fatalf("rich frames status = %d, body = %s", putResponse.Code, putResponse.Body.String())
 	}
@@ -223,19 +223,19 @@ func TestUploadComicAndReadPages(t *testing.T) {
 		t.Fatalf("saved rich frames = %#v", saved)
 	}
 	conflictResponse := httptest.NewRecorder()
-	a.Handler().ServeHTTP(conflictResponse, httptest.NewRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/frames", bytes.NewReader(putBody)))
+	a.Handler().ServeHTTP(conflictResponse, newLocalRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/frames", bytes.NewReader(putBody)))
 	if conflictResponse.Code != http.StatusConflict {
 		t.Fatalf("stale revision status = %d, body = %s", conflictResponse.Code, conflictResponse.Body.String())
 	}
 	polygon.Polygon = polygon.Polygon[:2]
 	invalidPolygonBody, _ := json.Marshal(replaceFramesRequest{Revision: 1, Frames: []Panel{polygon}})
 	invalidPolygonResponse := httptest.NewRecorder()
-	a.Handler().ServeHTTP(invalidPolygonResponse, httptest.NewRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/frames", bytes.NewReader(invalidPolygonBody)))
+	a.Handler().ServeHTTP(invalidPolygonResponse, newLocalRequest(http.MethodPut, "/api/v1/comics/"+comic.ID+"/pages/1/frames", bytes.NewReader(invalidPolygonBody)))
 	if invalidPolygonResponse.Code != http.StatusBadRequest {
 		t.Fatalf("invalid polygon status = %d, body = %s", invalidPolygonResponse.Code, invalidPolygonResponse.Body.String())
 	}
 	detectConflict := httptest.NewRecorder()
-	a.Handler().ServeHTTP(detectConflict, httptest.NewRequest(http.MethodPost, "/api/v1/comics/"+comic.ID+"/pages/1/detect", nil))
+	a.Handler().ServeHTTP(detectConflict, newLocalRequest(http.MethodPost, "/api/v1/comics/"+comic.ID+"/pages/1/detect", nil))
 	if detectConflict.Code != http.StatusConflict {
 		t.Fatalf("manual detection status = %d, body = %s", detectConflict.Code, detectConflict.Body.String())
 	}
@@ -248,7 +248,7 @@ func TestUploadComicAndReadPages(t *testing.T) {
 		t.Fatalf("manual frame changed after conflict: source=%q revision=%d", preservedSource, preservedRevision)
 	}
 	detectReset := httptest.NewRecorder()
-	a.Handler().ServeHTTP(detectReset, httptest.NewRequest(http.MethodPost, "/api/v1/comics/"+comic.ID+"/pages/1/detect?reset=true", nil))
+	a.Handler().ServeHTTP(detectReset, newLocalRequest(http.MethodPost, "/api/v1/comics/"+comic.ID+"/pages/1/detect?reset=true", nil))
 	if detectReset.Code != http.StatusOK {
 		t.Fatalf("reset detection status = %d, body = %s", detectReset.Code, detectReset.Body.String())
 	}
@@ -261,7 +261,7 @@ func TestUploadComicAndReadPages(t *testing.T) {
 	}
 
 	imageResponse := httptest.NewRecorder()
-	a.Handler().ServeHTTP(imageResponse, httptest.NewRequest(http.MethodGet, "/api/v1/comics/"+comic.ID+"/pages/1/image", nil))
+	a.Handler().ServeHTTP(imageResponse, newLocalRequest(http.MethodGet, "/api/v1/comics/"+comic.ID+"/pages/1/image", nil))
 	if imageResponse.Code != http.StatusOK {
 		t.Fatalf("image status = %d", imageResponse.Code)
 	}
@@ -381,7 +381,7 @@ func waitForComic(t *testing.T, a *App, id, status string) Comic {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		response := httptest.NewRecorder()
-		a.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/comics/"+id, nil))
+		a.Handler().ServeHTTP(response, newLocalRequest(http.MethodGet, "/api/v1/comics/"+id, nil))
 		if response.Code != http.StatusOK {
 			t.Fatalf("comic status = %d, body = %s", response.Code, response.Body.String())
 		}
@@ -466,7 +466,7 @@ func TestUnsupportedUploadTypeIsRejected(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/comics", &requestBody)
+	request := newLocalRequest(http.MethodPost, "/api/v1/comics", &requestBody)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 	response := httptest.NewRecorder()
 	a.Handler().ServeHTTP(response, request)

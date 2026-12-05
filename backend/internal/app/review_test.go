@@ -67,12 +67,12 @@ func TestApprovalAndYOLOExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	response := httptest.NewRecorder()
-	a.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/comics/test/pages/1/approve", nil))
+	a.Handler().ServeHTTP(response, newLocalRequest(http.MethodPost, "/api/v1/comics/test/pages/1/approve", nil))
 	if response.Code != http.StatusOK {
 		t.Fatalf("approve: %d %s", response.Code, response.Body.String())
 	}
 	export := httptest.NewRecorder()
-	a.Handler().ServeHTTP(export, httptest.NewRequest(http.MethodGet, "/api/v1/comics/test/training-export?format=yolo", nil))
+	a.Handler().ServeHTTP(export, newLocalRequest(http.MethodGet, "/api/v1/comics/test/training-export?format=yolo", nil))
 	if export.Code != http.StatusOK {
 		t.Fatalf("export: %d %s", export.Code, export.Body.String())
 	}

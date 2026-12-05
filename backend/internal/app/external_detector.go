@@ -46,6 +46,11 @@ type externalDetectionResponse struct {
 }
 
 func (a *App) detectPanelsFile(ctx context.Context, path, comicID string, page int, direction, contentType string) ([]Panel, error) {
+	// Oversized pages (for example, imported before the page limits existed) are
+	// rejected before either the external service or the Go decoder reads them.
+	if err := checkPageFileDimensions(path, fmt.Sprintf("Page %d", page)); errors.Is(err, errPageTooLarge) {
+		return nil, err
+	}
 	if strings.TrimSpace(a.config.PanelDetectorURL) != "" {
 		frames, err := a.detectPanelsExternal(ctx, path, comicID, page, direction, contentType)
 		if err == nil {

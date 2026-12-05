@@ -1,14 +1,101 @@
-import { defineConfig } from "vite";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
+// Production Content-Security-Policy (security finding F7). Dev is left unrestricted because Vite
+// HMR and React Refresh rely on inline scripts and a WebSocket.
+// - 'wasm-unsafe-eval': ONNX Runtime Web compiles its WASM backend in the inference worker.
+// - fonts.googleapis.com / fonts.gstatic.com: styles.css imports the DM Sans / DM Serif Display web fonts.
+const cspDirectives = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
+  "connect-src 'self'",
+  "img-src 'self' blob: data:",
+  "style-src 'self' https://fonts.googleapis.com",
+  "font-src https://fonts.gstatic.com",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+];
+// frame-ancestors is ignored in <meta> policies, so it is only sent as a response header.
+const cspHeader = [...cspDirectives, "frame-ancestors 'none'"].join("; ");
+
+/**
+ * Adds the CSP as a <meta> tag to the built index.html. A static host must still send the header
+ * form (with frame-ancestors) for the page and for the inference worker script, because dedicated
+ * workers do not inherit a <meta> policy.
+ */
+function productionCsp(): Plugin {
+  return {
+    name: "panel-reader-production-csp",
+    apply: "build",
+    transformIndexHtml() {
+      return [{ tag: "meta", attrs: { "http-equiv": "Content-Security-Policy", content: cspDirectives.join("; ") }, injectTo: "head-prepend" }];
+    },
+  };
+}
+
+/** Public path of the third-party notices; linked from the browser-provider credit in FrameEditor. */
+export const THIRD_PARTY_NOTICES_PATH = "/THIRD_PARTY_NOTICES.txt";
+const thirdPartyNoticesSource = fileURLToPath(new URL("../THIRD_PARTY_NOTICES.md", import.meta.url));
+
+/**
+ * Serves the repository-root THIRD_PARTY_NOTICES.md (the single source of truth) at a stable path:
+ * read on each request in dev, emitted into dist for builds (and therefore `vite preview`). The
+ * `.txt` name makes static hosts send text/plain so browsers display it instead of downloading.
+ */
+function thirdPartyNotices(): Plugin {
+  return {
+    name: "panel-reader-third-party-notices",
+    configureServer(server) {
+      server.middlewares.use(THIRD_PARTY_NOTICES_PATH, (request, response, next) => {
+        if (request.method !== "GET" && request.method !== "HEAD") return next();
+        readFile(thirdPartyNoticesSource, "utf8").then((text) => {
+          response.setHeader("Content-Type", "text/plain; charset=utf-8");
+          response.setHeader("X-Content-Type-Options", "nosniff");
+          response.end(request.method === "HEAD" ? undefined : text);
+        }, next);
+      });
+    },
+    async generateBundle() {
+      this.addWatchFile(thirdPartyNoticesSource);
+      let source: string;
+      try {
+        source = await readFile(thirdPartyNoticesSource, "utf8");
+      } catch {
+        this.error(`THIRD_PARTY_NOTICES.md is required for the build (expected at ${thirdPartyNoticesSource}).`);
+      }
+      // A UTF-8 byte-order mark makes browsers decode the text correctly even when a static host
+      // sends text/plain without a charset (as `vite preview` does).
+      this.emitFile({ type: "asset", fileName: THIRD_PARTY_NOTICES_PATH.slice(1), source: `\uFEFF${source}` });
+    },
+  };
+}
+
+const apiProxyTarget = process.env.PANEL_READER_API_PROXY ?? "http://127.0.0.1:8080";
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), productionCsp(), thirdPartyNotices()],
   server: {
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
     proxy: {
-      "/api": "http://127.0.0.1:8080",
+      "/api": apiProxyTarget,
+    },
+  },
+  preview: {
+    host: "127.0.0.1",
+    proxy: {
+      "/api": apiProxyTarget,
+    },
+    // `vite preview` serves the production build, so it sends the full header policy.
+    headers: {
+      "Content-Security-Policy": cspHeader,
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
     },
   },
 });
