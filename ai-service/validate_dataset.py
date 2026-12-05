@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import sys
 from dataclasses import dataclass
@@ -14,6 +16,8 @@ except ImportError as error:  # pragma: no cover - depends on the environment
     ) from error
 
 
+SPLIT_MANIFEST = "split-manifest.json"
+CLASS_POLICY = "panel-only/v1"
 IMAGE_EXTENSIONS = {".bmp", ".dng", ".jpeg", ".jpg", ".mpo", ".png", ".tif", ".tiff", ".webp"}
 
 
@@ -109,6 +113,7 @@ def validate_dataset(data_path: str | Path) -> tuple[dict[str, SplitSummary], li
     if not root.is_dir():
         errors.append(f"dataset path does not exist: {root}")
 
+    split_images: dict[str, list[Path]] = {}
     for split in ("train", "val", "test"):
         configured = document.get(split)
         if configured is None:
@@ -133,6 +138,7 @@ def validate_dataset(data_path: str | Path) -> tuple[dict[str, SplitSummary], li
             continue
         images = sorted(path for path in image_directory.rglob("*") if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS)
         summary.images = len(images)
+        split_images[split] = images
         if not images:
             errors.append(f"{split} contains no supported images: {image_directory}")
         for image in images:
@@ -167,7 +173,109 @@ def validate_dataset(data_path: str | Path) -> tuple[dict[str, SplitSummary], li
                 relative = label.relative_to(label_directory).with_suffix("")
                 if relative not in image_stems:
                     errors.append(f"{split}: label has no matching image: {label}")
+    errors.extend(leakage_errors(root, split_images))
     return summaries, errors
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def leakage_errors(root: Path, split_images: dict[str, list[Path]]) -> list[str]:
+    """Report cross-split leakage.
+
+    Always: byte-identical image files in more than one split (any dataset, any source).
+    When the dataset root holds a split-manifest.json from prepare_approved_export.py: every
+    image must be recorded, no group (comic or mapped series) may appear in two splits, every
+    source export must use classPolicy panel-only/v1 with panel-only label provenance, and with a
+    frozen holdout no holdout page may be in train/val and the test groups must equal the pinned
+    groups. Re-encoded or resized near-duplicates are not detected.
+    """
+    errors: list[str] = []
+    by_digest: dict[str, list[tuple[str, Path]]] = {}
+    digest_of: dict[Path, str] = {}
+    for split, images in split_images.items():
+        for image in images:
+            try:
+                digest_of[image] = _sha256_file(image)
+                by_digest.setdefault(digest_of[image], []).append((split, image))
+            except OSError as error:
+                errors.append(f"{split}: cannot read {image}: {error}")
+    for digest, entries in sorted(by_digest.items()):
+        splits = sorted({split for split, _ in entries})
+        if len(splits) > 1:
+            paths = ", ".join(f"{split}:{image.name}" for split, image in entries)
+            errors.append(f"leakage: byte-identical image (sha256 {digest[:12]}) in splits {', '.join(splits)}: {paths}")
+
+    manifest_path = root / SPLIT_MANIFEST
+    if not manifest_path.is_file():
+        return errors
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        return errors + [f"leakage: cannot read {manifest_path}: {error}"]
+    if not isinstance(manifest, dict):
+        return errors + [f"leakage: {manifest_path} must contain a JSON object"]
+    records = manifest.get("images")
+    if manifest.get("splitLevel") != "group":
+        return errors + [
+            f"leakage: {manifest_path} records a page-level (legacy) split, which can put pages of one "
+            "comic in several splits; re-run prepare_approved_export.py to make a group split"
+        ]
+    if not isinstance(records, dict):
+        return errors + [f"leakage: {manifest_path} has no per-image group records"]
+    sources = manifest.get("sourceExports")
+    if not isinstance(sources, list) or not sources or any(
+        not isinstance(source, dict) or source.get("classPolicy") != CLASS_POLICY for source in sources
+    ):
+        errors.append(
+            f"labels: {manifest_path} was built from an export without classPolicy {CLASS_POLICY} "
+            "(pre-v2 exports label non-panel frames as panels); re-export and re-run prepare_approved_export.py"
+        )
+    holdout = manifest.get("holdout")
+    blocked: set[str] = set()
+    pinned: set[str] | None = None
+    if holdout is not None:
+        if not isinstance(holdout, dict) or not isinstance(holdout.get("pageSha256"), list) \
+                or not isinstance(holdout.get("testGroups"), list):
+            errors.append(f"leakage: {manifest_path} has a malformed holdout record")
+        else:
+            blocked = {str(digest) for digest in holdout["pageSha256"]}
+            pinned = {str(group) for group in holdout["testGroups"]}
+    group_splits: dict[str, set[str]] = {}
+    for split, images in split_images.items():
+        for image in images:
+            try:
+                key = image.relative_to(root).as_posix()
+            except ValueError:
+                key = image.as_posix()
+            if split != "test" and digest_of.get(image) in blocked:
+                errors.append(f"leakage: {split} image {key} is a holdout page ({holdout.get('name')} v{holdout.get('version')})")
+            record = records.get(key)
+            group = record.get("group") if isinstance(record, dict) else None
+            if not isinstance(group, str) or not group:
+                errors.append(f"leakage: {split} image is not recorded with a group in {SPLIT_MANIFEST}: {key}")
+                continue
+            labels = record.get("labels")
+            if not isinstance(labels, list) or any(
+                not isinstance(label, dict) or label.get("frameType") != "panel" for label in labels
+            ):
+                errors.append(f"labels: {key} has missing or non-panel label provenance in {SPLIT_MANIFEST}")
+            group_splits.setdefault(group, set()).add(split)
+    for group, splits in sorted(group_splits.items()):
+        if len(splits) > 1:
+            errors.append(f"leakage: group {group} has images in splits {', '.join(sorted(splits))}")
+    if pinned is not None:
+        test_groups = {group for group, splits in group_splits.items() if "test" in splits}
+        if test_groups != pinned:
+            errors.append(
+                f"leakage: test groups {sorted(test_groups)} differ from the frozen holdout testGroups {sorted(pinned)}"
+            )
+    return errors
 
 
 def main(argv: list[str] | None = None) -> int:

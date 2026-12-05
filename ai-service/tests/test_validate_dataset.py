@@ -14,7 +14,8 @@ class DatasetValidationTests(unittest.TestCase):
         for split in ("train", "valid"):
             (root / split / "images").mkdir(parents=True)
             (root / split / "labels").mkdir(parents=True)
-            (root / split / "images" / "page.jpg").touch()
+            # Distinct placeholder bytes per split: identical files would be cross-split leakage.
+            (root / split / "images" / "page.jpg").write_bytes(f"placeholder-{split}".encode())
             (root / split / "labels" / "page.txt").write_text(label, encoding="utf-8")
         data = root / "data.yaml"
         data.write_text(yaml.safe_dump({"path": ".", "train": "train/images", "val": "valid/images", "names": {0: "panel"}}), encoding="utf-8")
