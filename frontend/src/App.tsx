@@ -1,4 +1,10 @@
-import { ChangeEvent, CSSProperties, startTransition, useEffect, useRef, useState } from "react";
+import { ReactNode, startTransition, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Library, ThemeButton } from "./library/Library";
+import { lastEnabledFrameOrder, needsLastFrameLookup, parseShelfProgress, type ShelfProgress } from "./library/shelf";
+import { useTheme } from "./theme";
+import { Dialog } from "./ui/Dialog";
+import { Icon, type IconName } from "./ui/Icon";
+import { PagesDrawer, ReaderSettings } from "./reader/ReaderPanels";
 import { FocusFrame } from "./reader/engine/camera";
 import { FrameEditor } from "./reader/editor/FrameEditor";
 import { preloadImage, preloadWindow } from "./reader/preloading/images";
@@ -8,6 +14,8 @@ import { adaptRfdetrPanelBoxes } from "./reader/inference/geometry";
 import { browserAspectError, checkMangaModelAvailability, createBrowserDetectionRequest, decodeRawPageBitmap, dropSubPixelCandidates, inferenceDeadlinePhase, MangaInferenceWorker, runWithInferenceDeadline, type InferenceProgress } from "./reader/inference/browser-detection";
 import { modelIdentity, type MangaPanelManifest } from "./reader/inference/manifest";
 import { panelPositionLabel } from "./reader/reader-labels";
+import { isTypingTarget, logicalStep, readerKeyAction, verticalPageIndex, type Side } from "./reader/reader-input";
+import { readRtlPreference, writeRtlPreference } from "./reader/reading-prefs";
 import { effectiveDetectionProvider, FrameRevisionConflictError, persistDetectionProvider, readDetectionProvider, requestServerDetection, saveFrames, submitBrowserDetection, type DetectionProvider, type PageFrameState } from "./reader/frames-api";
 
 const API = "/api/v1";
@@ -21,6 +29,7 @@ interface Comic {
   error_message?: string;
   page_count: number;
   cover_url?: string;
+  created_at?: string;
   contentType: "comic" | "manga" | "webtoon";
   readingDirection: "ltr" | "rtl" | "vertical";
   defaultReadingMode: "panel" | "page" | "vertical";
@@ -61,7 +70,32 @@ interface APIError {
   error?: { message?: string };
 }
 
+interface Toast {
+  id: number;
+  message: string;
+  icon: IconName;
+}
+
+/** Reader chrome hides after this long without pointer movement or key presses. */
+const CHROME_IDLE_MS = 3200;
+/** Vertical mode saves progress at most this often while scrolling (trailing save included). */
+const VERTICAL_PROGRESS_INTERVAL_MS = 1500;
+
+const READER_MODES: Array<{ mode: ReaderMode; label: string; icon: IconName }> = [
+  { mode: "panel", label: "Panel", icon: "panel" },
+  { mode: "page", label: "Page", icon: "page" },
+  { mode: "book", label: "Vertical", icon: "scroll" },
+];
+
 export function App() {
+  const { theme, toggleTheme } = useTheme();
+  const [shelfProgress, setShelfProgress] = useState<Record<string, ShelfProgress>>({});
+  const [importName, setImportName] = useState("");
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [pagesOpen, setPagesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const toastId = useRef(0);
   const [comics, setComics] = useState<Comic[]>([]);
   const [comic, setComic] = useState<Comic | null>(null);
   const [pages, setPages] = useState<Page[]>([]);
@@ -69,6 +103,10 @@ export function App() {
   const [panelIndex, setPanelIndex] = useState(-1);
   const [readerMode, setReaderMode] = useState<ReaderMode>("page");
   const [direction, setDirection] = useState<"ltr" | "rtl">("ltr");
+  // Right-to-left navigation (arrow keys, tap zones, swipes, dock order). A per-browser preference
+  // separate from the stored `direction` progress field, which is saved unchanged.
+  const [rtl, setRtl] = useState(false);
+  const [chromeHidden, setChromeHidden] = useState(false);
   const [editingFrames, setEditingFrames] = useState(false);
   const [showFrameDebug, setShowFrameDebug] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -91,6 +129,12 @@ export function App() {
   const queuedNavigation = useRef<-1 | 1 | null>(null);
   const inferenceWorkerRef = useRef<MangaInferenceWorker | null>(null);
   const activeComicIdRef = useRef<string | null>(null);
+  const chromeTimerRef = useRef<number | undefined>(undefined);
+  const chromeBlockedRef = useRef(false);
+  const lastProgressSaveRef = useRef(0);
+  const rtlActive = rtl && readerMode !== "book";
+  const chromeBlocked = settingsOpen || pagesOpen || shortcutsOpen || !!pendingDelete;
+  chromeBlockedRef.current = chromeBlocked;
 
   useEffect(() => {
     void loadComics();
@@ -120,35 +164,109 @@ export function App() {
 
   useEffect(() => {
     function navigate(event: KeyboardEvent) {
-      const target = event.target as HTMLElement | null;
-      if (target?.matches("input, textarea, select, [contenteditable='true']")) return;
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        navigateReader(-1);
+      // The frame editor owns the keyboard while it is open (its arrows nudge frames).
+      if (!comic || editingFrames) return;
+      if (isTypingTarget(event.target)) return;
+      // Open dialogs own the keyboard; they handle Escape themselves.
+      if (shortcutsOpen || pendingDelete) return;
+      if (event.key === "Escape" && (pagesOpen || settingsOpen)) { setPagesOpen(false); setSettingsOpen(false); return; }
+      if (event.key === "Escape" && document.fullscreenElement) { void document.exitFullscreen(); return; }
+      const action = readerKeyAction({ key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, typing: false }, { mode: readerMode, rtl });
+      if (action?.type !== "toggle-chrome") wakeChrome();
+      if (!action) return;
+      switch (action.type) {
+        case "step": event.preventDefault(); navigateReader(action.delta); break;
+        case "first":
+          event.preventDefault();
+          if (readerMode === "book") scrollToBookPage(0); else void changePage(0, readerMode === "panel" ? 0 : -1);
+          break;
+        case "last":
+          event.preventDefault();
+          if (readerMode === "book") scrollToBookPage(pages.length - 1); else void changePage(pages.length - 1, readerMode === "panel" ? Math.max(0, activeFrames(pages[pages.length - 1]).length - 1) : -1);
+          break;
+        case "zoom-in": setZoom(zoom * 1.25); break;
+        case "zoom-out": setZoom(zoom / 1.25); break;
+        case "zoom-reset": setZoom(1); setPan({ x: 0, y: 0 }); break;
+        case "toggle-outlines": setShowFrameDebug((value) => !value); break;
+        case "toggle-pages": setSettingsOpen(false); setPagesOpen((value) => !value); break;
+        case "edit": openEditor(); break;
+        case "fullscreen": void document.documentElement.requestFullscreen?.(); break;
+        case "toggle-chrome": toggleChrome(); break;
+        case "cycle-mode": cycleMode(); break;
+        case "shortcuts": event.preventDefault(); setShortcutsOpen(true); break;
       }
-      if (event.key === "ArrowRight" || event.key === " ") {
-        event.preventDefault();
-        navigateReader(event.key === " " && event.shiftKey ? -1 : 1);
-      }
-      if (event.key.toLowerCase() === "f") void document.documentElement.requestFullscreen?.();
-      if (event.key.toLowerCase() === "m") cycleMode();
-      if (event.key === "Home") { event.preventDefault(); void changePage(0, readerMode === "panel" ? 0 : -1); }
-      if (event.key === "End") { event.preventDefault(); void changePage(pages.length - 1, readerMode === "panel" ? Math.max(0, activeFrames(pages[pages.length - 1]).length - 1) : -1); }
-      if (event.key === "Escape" && document.fullscreenElement) void document.exitFullscreen();
     }
     window.addEventListener("keydown", navigate);
     return () => window.removeEventListener("keydown", navigate);
-  }, [direction, pageIndex, panelIndex, pages, readerMode]);
+  }, [comic, editingFrames, direction, rtl, zoom, chromeHidden, pageIndex, panelIndex, pages, readerMode, shortcutsOpen, pendingDelete, pagesOpen, settingsOpen]);
+
+  // Chrome auto-hide: shown on mouse movement and key presses, hidden after CHROME_IDLE_MS. It never
+  // hides while a menu, drawer or dialog is open, or while focus or the mouse is inside the chrome.
+  // The chrome overlays the stage, so hiding it does not change the camera viewport.
+  useEffect(() => {
+    if (!comic || editingFrames) return;
+    function move(event: PointerEvent) { if (event.pointerType === "mouse" || event.pointerType === "pen") wakeChrome(); }
+    window.addEventListener("pointermove", move);
+    wakeChrome();
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.clearTimeout(chromeTimerRef.current);
+    };
+  }, [comic, editingFrames]);
+
+  useEffect(() => {
+    if (chromeBlocked) {
+      window.clearTimeout(chromeTimerRef.current);
+      setChromeHidden(false);
+    } else if (comic) wakeChrome();
+  }, [chromeBlocked]);
+
+  // Vertical mode: the current page follows the scroll position (rAF-throttled), feeding the dock,
+  // the title label and the throttled progress save below.
+  useEffect(() => {
+    if (!comic || readerMode !== "book" || editingFrames) return;
+    let frame = 0;
+    const elements = pages.map((item) => document.getElementById(`book-page-${item.number}`));
+    function update() {
+      frame = 0;
+      const tops = elements.map((element) => element ? element.getBoundingClientRect().top : Number.POSITIVE_INFINITY);
+      const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+      const index = verticalPageIndex(tops, window.innerHeight, atBottom && window.scrollY > 0);
+      setPageIndex((current) => current === index ? current : index);
+    }
+    function schedule() { if (!frame) frame = window.requestAnimationFrame(update); }
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    return () => {
+      window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [comic, readerMode, pages, editingFrames]);
+
+  // Entering vertical mode (or opening a comic in it) scrolls to the current page. Images carry their
+  // page dimensions, so the layout is stable before they load.
+  useLayoutEffect(() => {
+    if (!comic || readerMode !== "book" || editingFrames) return;
+    if (pageIndex <= 0) window.scrollTo(0, 0);
+    else document.getElementById(`book-page-${pages[pageIndex]?.number}`)?.scrollIntoView({ block: "start" });
+    // Only on entering the mode; scrolling itself updates pageIndex afterwards.
+  }, [comic, readerMode, editingFrames]);
 
   useEffect(() => {
     if (!comic || !pages.length) return;
     const mode = readerMode === "book" ? "vertical" : readerMode;
     const frame = panelIndex >= 0 ? activeFrames(pages[pageIndex])[panelIndex]?.order ?? 1 : 1;
+    // Vertical mode changes pages continuously while scrolling, so it is throttled; other modes keep the
+    // existing 600 ms debounce.
+    const delay = readerMode === "book" ? Math.max(200, lastProgressSaveRef.current + VERTICAL_PROGRESS_INTERVAL_MS - Date.now()) : 600;
     const timer = window.setTimeout(() => {
+      lastProgressSaveRef.current = Date.now();
       const progress = { page: pageIndex + 1, frame, mode, direction };
-      localStorage.setItem(`panel-reader:${comic.id}`, JSON.stringify(progress));
+      // savedAt is local-only (it orders "continue reading" when the API is unreachable); the API body is unchanged.
+      localStorage.setItem(`panel-reader:${comic.id}`, JSON.stringify({ ...progress, savedAt: Date.now() }));
       void fetch(`${API}/comics/${comic.id}/progress`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(progress) });
-    }, 600);
+    }, delay);
     return () => window.clearTimeout(timer);
   }, [comic, direction, pageIndex, panelIndex, pages, readerMode]);
 
@@ -169,13 +287,69 @@ export function App() {
     try {
       const response = await fetch(`${API}/comics`);
       if (!response.ok) throw new Error("Could not load your comics.");
-      setComics(await response.json() as Comic[]);
+      const loaded = await response.json() as Comic[];
+      setComics(loaded);
+      void loadShelfProgress(loaded);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not connect to the API.");
     }
   }
 
-  async function openComic(selected: Comic) {
+  /** Reads each ready comic's saved position from the existing progress API (local copy as fallback). */
+  async function loadShelfProgress(list: Comic[]) {
+    const entries = await Promise.all(list.filter((item) => item.status === "ready").map(async (item) => {
+      let saved: ShelfProgress | null = null;
+      try {
+        const response = await fetch(`${API}/comics/${item.id}/progress`);
+        if (response.ok) saved = parseShelfProgress(await response.json());
+      } catch { /* Fall back to this browser's copy below. */ }
+      if (!saved || saved.updatedAt === 0) {
+        try {
+          saved = parseShelfProgress(JSON.parse(localStorage.getItem(`panel-reader:${item.id}`) || "null")) ?? saved;
+        } catch { /* Ignore malformed local progress. */ }
+      }
+      // "Finished" in panel mode depends on the last page's frames; read them only for comics whose
+      // saved position is already on the last page (existing frames endpoint, read-only).
+      if (saved && needsLastFrameLookup(item, saved)) {
+        try {
+          const response = await fetch(`${API}/comics/${item.id}/pages/${item.page_count}/frames`);
+          if (response.ok) {
+            const body = await response.json() as { frames?: Array<{ order: number; isEnabled: boolean }> };
+            if (Array.isArray(body.frames)) saved = { ...saved, lastFrame: lastEnabledFrameOrder(body.frames) };
+          }
+        } catch { /* Unknown: the comic simply is not shown as finished. */ }
+      }
+      return [item.id, saved] as const;
+    }));
+    setShelfProgress((current) => {
+      const next = { ...current };
+      for (const [id, saved] of entries) if (saved) next[id] = saved;
+      return next;
+    });
+  }
+
+  function showToast(message: string, icon: IconName = "check") {
+    const id = ++toastId.current;
+    setToasts((current) => [...current.slice(-2), { id, message, icon }]);
+    window.setTimeout(() => setToasts((current) => current.filter((toast) => toast.id !== id)), 2600);
+  }
+
+  function closeReader() {
+    if (comic && pages.length) {
+      const id = comic.id;
+      const frame = panelIndex >= 0 ? activeFrames(pages[pageIndex])[panelIndex]?.order ?? 1 : 1;
+      const mode = readerMode === "book" ? "vertical" : readerMode;
+      const lastFrame = lastEnabledFrameOrder(pages[pages.length - 1].frames);
+      setShelfProgress((current) => ({ ...current, [id]: { page: pageIndex + 1, updatedAt: Date.now(), mode, frame, lastFrame } }));
+    }
+    if (document.fullscreenElement) void document.exitFullscreen();
+    setPagesOpen(false);
+    setSettingsOpen(false);
+    activeComicIdRef.current = null;
+    setComic(null);
+  }
+
+  async function openComic(selected: Comic, fromStart = false) {
     setError("");
     const response = await fetch(`${API}/comics/${selected.id}/pages`);
     if (!response.ok) {
@@ -198,17 +372,21 @@ export function App() {
       if (response.ok) restored = await response.json() as SavedProgress;
       if (!restored) restored = JSON.parse(localStorage.getItem(`panel-reader:${selected.id}`) || "null") as SavedProgress | null;
     } catch { /* Local progress remains a safe fallback. */ }
-    const restoredPage = Math.max(0, Math.min(loaded.length - 1, (restored?.page ?? 1) - 1));
+    // "From the beginning" keeps the saved mode and direction but starts on the first page/frame.
+    const restoredPage = fromStart ? 0 : Math.max(0, Math.min(loaded.length - 1, (restored?.page ?? 1) - 1));
     await preloadImage(preparedPages[restoredPage].image_url).catch(() => undefined);
     setPageIndex(restoredPage);
     const defaultMode = selected.defaultReadingMode === "vertical" ? "book" : selected.defaultReadingMode || "page";
     setReaderMode(restored?.mode === "vertical" ? "book" : restored?.mode ?? defaultMode);
     setDirection(restored?.direction ?? (selected.readingDirection === "rtl" ? "rtl" : "ltr"));
-    const frameIndex = restored?.mode === "panel" ? Math.max(0, activeFrames(loaded[restoredPage]).findIndex((frame) => frame.order === restored?.frame)) : -1;
+    setRtl(readRtlPreference(safeLocalStorage(), selected.contentType));
+    setChromeHidden(false);
+    const frameIndex = restored?.mode === "panel" ? fromStart ? 0 : Math.max(0, activeFrames(loaded[restoredPage]).findIndex((frame) => frame.order === restored?.frame)) : -1;
     setPanelIndex(frameIndex);
   }
 
   function selectMode(mode: ReaderMode) {
+    if (mode !== readerMode) showToast(`${READER_MODES.find((item) => item.mode === mode)!.label} mode`, READER_MODES.find((item) => item.mode === mode)!.icon);
     setReaderMode(mode);
     setPanelIndex(mode === "panel" ? Math.max(0, panelIndex) : -1);
     setPan({ x: 0, y: 0 });
@@ -219,10 +397,64 @@ export function App() {
     selectMode(modes[(modes.indexOf(readerMode) + 1) % modes.length]);
   }
 
+  function wakeChrome() {
+    setChromeHidden(false);
+    window.clearTimeout(chromeTimerRef.current);
+    chromeTimerRef.current = window.setTimeout(function hide() {
+      // Try again later instead of hiding under the user's focus or mouse.
+      const active = document.activeElement;
+      if (chromeBlockedRef.current) return;
+      if (active?.closest(".r-top, .r-bottom") || document.querySelector(".r-top:hover, .r-bottom:hover")) {
+        chromeTimerRef.current = window.setTimeout(hide, CHROME_IDLE_MS);
+        return;
+      }
+      setChromeHidden(true);
+    }, CHROME_IDLE_MS);
+  }
+
+  function toggleChrome() {
+    if (!chromeHidden) {
+      if (chromeBlocked) return;
+      window.clearTimeout(chromeTimerRef.current);
+      // Do not leave keyboard focus on a control that is about to be hidden.
+      if ((document.activeElement as HTMLElement | null)?.closest(".r-top, .r-bottom")) (document.activeElement as HTMLElement).blur();
+      setChromeHidden(true);
+    } else wakeChrome();
+  }
+
+  function openEditor() {
+    setPagesOpen(false);
+    setSettingsOpen(false);
+    setEditingFrames(true);
+  }
+
+  /** Editor page buttons: FrameEditor saves first, then calls this; a failed image load keeps the page. */
+  async function editorPage(target: number) {
+    if (!(await changePage(target, 0))) throw new Error(`Page ${target + 1} could not be loaded. Your frames on this page are saved; try again.`);
+  }
+
+  function toggleRtl(value: boolean) {
+    setRtl(value);
+    writeRtlPreference(safeLocalStorage(), comic?.contentType, value);
+    showToast(value ? "Right-to-left reading" : "Left-to-right reading", "book");
+  }
+
+  function scrollToBookPage(index: number) {
+    const target = pages[Math.max(0, Math.min(pages.length - 1, index))];
+    if (!target) return;
+    document.getElementById(`book-page-${target.number}`)?.scrollIntoView({ block: "start" });
+  }
+
+  /** Tap zones and swipes report a visual side; right-to-left reading swaps it. */
+  function stepVisual(side: Side) {
+    navigateReader(logicalStep(side, rtl, readerMode));
+  }
+
   function navigateReader(direction: -1 | 1) {
     if (changingRef.current) { queuedNavigation.current = direction; return; }
     if (readerMode === "book") {
-      window.scrollBy({ top: direction * window.innerHeight * 0.85, behavior: "smooth" });
+      const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      window.scrollBy({ top: direction * window.innerHeight * 0.85, behavior: reduce ? "auto" : "smooth" });
       return;
     }
     if (readerMode === "page") {
@@ -249,8 +481,8 @@ export function App() {
     }
   }
 
-  async function changePage(targetPage: number, targetFrame: number) {
-    if (targetPage < 0 || targetPage >= pages.length || changingRef.current) return;
+  async function changePage(targetPage: number, targetFrame: number): Promise<boolean> {
+    if (targetPage < 0 || targetPage >= pages.length || changingRef.current) return false;
     changingRef.current = true;
     setChangingPage(true);
     setImageError("");
@@ -260,7 +492,7 @@ export function App() {
       setImageError(cause instanceof Error ? cause.message : "The page image could not be loaded.");
       changingRef.current = false;
       setChangingPage(false);
-      return;
+      return false;
     }
     startTransition(() => {
       setPageIndex(targetPage);
@@ -268,6 +500,7 @@ export function App() {
       setPan({ x: 0, y: 0 });
       setChangingPage(false);
     });
+    return true;
   }
 
   function setZoom(value: number) { setZoomState(Math.max(.25, Math.min(5, value))); }
@@ -285,7 +518,9 @@ export function App() {
     setComic(updated);
     setComics((current) => current.map((item) => item.id === updated.id ? updated : item));
     setDirection(updated.readingDirection === "rtl" ? "rtl" : "ltr");
+    setRtl(readRtlPreference(safeLocalStorage(), updated.contentType));
     if (updated.defaultReadingMode === "vertical") setReaderMode("book");
+    showToast(`Reading as ${titleCase(updated.contentType)}`);
     const pagesResponse = await fetch(`${API}/comics/${updated.id}/pages`);
     if (pagesResponse.ok) {
       const refreshed = await pagesResponse.json() as Page[];
@@ -392,9 +627,9 @@ export function App() {
     } : item));
   }
 
-  async function upload(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) return;
+  async function importFile(file: File) {
+    if (uploading) return;
+    setImportName(file.name);
     setUploading(true);
     setImportProgress(0);
     setImportPhase("Uploading");
@@ -409,6 +644,7 @@ export function App() {
       setComics((current) => [imported, ...current]);
       const ready = await waitForImport(imported.id);
       setComics((current) => current.map((item) => item.id === ready.id ? ready : item));
+      showToast(`“${ready.title}” is ready to read`);
       await openComic(ready);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Import failed.");
@@ -416,7 +652,7 @@ export function App() {
       setUploading(false);
       setImportProgress(0);
       setImportPhase("");
-      event.target.value = "";
+      setImportName("");
     }
   }
 
@@ -467,6 +703,7 @@ export function App() {
       }
       setComics((current) => current.filter((item) => item.id !== pendingDelete.id));
       localStorage.removeItem(`panel-reader:${pendingDelete.id}`);
+      showToast(`Deleted “${pendingDelete.title}”`, "trash");
       setPendingDelete(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not delete comic.");
@@ -475,14 +712,28 @@ export function App() {
     }
   }
 
+  const toastStack = <div className="toasts" role="status" aria-live="polite">{toasts.map((toast) => <div className="toast" key={toast.id}><Icon name={toast.icon} />{toast.message}</div>)}</div>;
+  const shortcutsDialog = shortcutsOpen && (
+    <Dialog className="keys" labelledBy="shortcuts-title" onClose={() => setShortcutsOpen(false)}>
+      <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+      <dl className="key-grid">{SHORTCUTS.map(([label, keys]) => <div className="key-row" key={label}><dt>{label}</dt><dd>{keys}</dd></div>)}</dl>
+      <h3 className="key-sub">Frame editor</h3>
+      <dl className="key-grid">{EDITOR_SHORTCUTS.map(([label, keys]) => <div className="key-row" key={label}><dt>{label}</dt><dd>{keys}</dd></div>)}</dl>
+      <p className="key-note">Shortcuts are ignored while you type in a field. With right-to-left on, ← and → (and swipes and the side tap zones) are swapped.</p>
+      <div className="dialog-actions"><button className="btn" data-autofocus onClick={() => setShortcutsOpen(false)}>Got it</button></div>
+    </Dialog>
+  );
+
   if (comic && pages.length > 0) {
     const page = pages[pageIndex];
     const positionLabel = readerMode === "panel"
       ? panelPositionLabel(pageIndex + 1, panelIndex, activeFrames(page).length)
-      : readerMode === "book" ? `${pages.length} pages` : `${pageIndex + 1} / ${pages.length}`;
+      : `${pageIndex + 1} / ${pages.length}`;
     if (editingFrames) {
       const editorDetectionProvider = effectiveDetectionProvider(comic.contentType, detectionProvider);
-      return <FrameEditor key={page.number} image={page.image_url} initialFrames={page.frames} reviewStatus={page.reviewStatus || "unreviewed"} detectionReport={page.detectionReport || { warnings: [], panelCount: page.frames.length, coverage: 0, averageConfidence: 0 }} contentType={comic.contentType} detectionProvider={editorDetectionProvider} localInferenceAvailable={!!mangaManifest} localInferenceStatus={localInferenceStatus} localModelSizeBytes={mangaManifest?.source.size_bytes} onDetectionProviderChange={setDetectionProvider} onCancel={() => setEditingFrames(false)} onExport={(format) => { window.location.href = `${API}/comics/${comic.id}/training-export?format=${format}`; }} onApprove={async (approved) => {
+      return <><FrameEditor key={page.number} title={comic.title} pageLabel={`Page ${pageIndex + 1} of ${pages.length}`} theme={theme} onToggleTheme={toggleTheme} image={page.image_url} initialFrames={page.frames} reviewStatus={page.reviewStatus || "unreviewed"} detectionReport={page.detectionReport || { warnings: [], panelCount: page.frames.length, coverage: 0, averageConfidence: 0 }} contentType={comic.contentType} detectionProvider={editorDetectionProvider} localInferenceAvailable={!!mangaManifest} localInferenceStatus={localInferenceStatus} localModelSizeBytes={mangaManifest?.source.size_bytes} onDetectionProviderChange={setDetectionProvider} onCancel={() => setEditingFrames(false)}
+        onPreviousPage={pageIndex > 0 ? () => editorPage(pageIndex - 1) : undefined}
+        onNextPage={pageIndex < pages.length - 1 ? () => editorPage(pageIndex + 1) : undefined} onExport={(format) => { window.location.href = `${API}/comics/${comic.id}/training-export?format=${format}`; }} onApprove={async (approved) => {
         const response = await fetch(`${API}/comics/${comic.id}/pages/${page.number}/${approved ? "approve" : "unapprove"}`, { method: "POST" });
         if (!response.ok) {
           const body = await response.json() as APIError;
@@ -502,115 +753,143 @@ export function App() {
           throw cause;
         }
         if (activeComicIdRef.current === comicId) applyPageState(page.number, saved, saved.frames.some((frame) => frame.isEnabled));
-      }} />;
+      }} />{toastStack}</>;
     }
+    const busyNavigation = changingPage;
+    const chromeClass = chromeHidden ? " chrome-hidden" : "";
     return (
-      <main className={`reader-shell mode-${readerMode}`}>
-        <header className="reader-bar">
-          <button className="text-button" onClick={() => { activeComicIdRef.current = null; setComic(null); }}>Library</button>
-          <div className="reader-title">
-            <strong>{comic.title}</strong>
-            <span>{positionLabel}</span>
+      <main className={`reader-shell mode-${readerMode}${changingPage ? " loading" : ""}${chromeClass}`} aria-label="Reader">
+        <header className="r-top" onFocus={wakeChrome}>
+          <div className="r-left">
+            <button className="icon-btn" data-tip="Back to library" aria-label="Back to library" onClick={closeReader}><Icon name="back" /></button>
+            <div className="r-title"><strong>{comic.title}</strong><span>{positionLabel}</span></div>
           </div>
-          <div className="reader-actions">
-            {readerMode === "panel" && <button className={`debug-button${showFrameDebug ? " active" : ""}`} onClick={() => setShowFrameDebug((value) => !value)}>Outline</button>}
-            {readerMode === "panel" && <button className="debug-button" onClick={() => setEditingFrames(true)}>Edit frames</button>}
-            <select className="content-type-control" aria-label="Comic type" value={comic.contentType || "comic"} onChange={(event) => void changeContentType(event.target.value as Comic["contentType"])}><option value="comic">Comic</option><option value="manga">Manga</option><option value="webtoon">Webtoon</option></select>
-            <div className="mode-switcher" aria-label="Reading mode">
-              {(["panel", "page", "book"] as ReaderMode[]).map((mode) => (
-                <button className={readerMode === mode ? "active" : ""} key={mode} onClick={() => selectMode(mode)}>{mode === "book" ? "Vertical" : titleCase(mode)}</button>
+          <div className="modes-wrap">
+            <div className="segmented glass" role="group" aria-label="Reading mode">
+              {READER_MODES.map((item) => (
+                <button className={readerMode === item.mode ? "active" : ""} aria-pressed={readerMode === item.mode} key={item.mode} onClick={() => selectMode(item.mode)}><Icon name={item.icon} />{item.label}</button>
               ))}
             </div>
-            <button className="text-button fullscreen-button" onClick={() => void document.documentElement.requestFullscreen?.()}>Fullscreen</button>
+          </div>
+          <div className="r-right">
+            {readerMode === "panel" && <button className={`icon-btn hide-sm${showFrameDebug ? " on" : ""}`} data-tip="Panel outlines (O)" aria-label="Show panel outlines" aria-pressed={showFrameDebug} onClick={() => setShowFrameDebug((value) => !value)}><Icon name="outline" /></button>}
+            {readerMode === "panel" && <button className="icon-btn" data-tip="Edit frames (E)" aria-label="Edit frames" onClick={openEditor}><Icon name="pen" /></button>}
+            <button className={`icon-btn${pagesOpen ? " on" : ""}`} data-tip="All pages (P)" aria-label="All pages" aria-expanded={pagesOpen} aria-controls="pages-drawer" onClick={() => { setSettingsOpen(false); setPagesOpen((value) => !value); }}><Icon name="grid" /></button>
+            <div className="pop-wrap">
+              <button className={`icon-btn${settingsOpen ? " on" : ""}`} data-tip="Reading settings" aria-label="Reading settings" aria-expanded={settingsOpen} aria-controls="reader-settings" onClick={() => { setPagesOpen(false); setSettingsOpen((value) => !value); }}><Icon name="settings" /></button>
+              {settingsOpen && <ReaderSettings
+                speed={speed} onSpeed={setSpeed}
+                contentType={comic.contentType || "comic"} onContentType={(value) => void changeContentType(value)}
+                theme={theme} onToggleTheme={toggleTheme}
+                rtl={rtl} onRtl={toggleRtl}
+                onClose={() => setSettingsOpen(false)}
+              />}
+            </div>
+            <button className="icon-btn hide-sm" data-tip="Shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShortcutsOpen(true)}><Icon name="key" /></button>
+            <button className="icon-btn hide-sm" data-tip="Fullscreen (F)" aria-label="Fullscreen" onClick={() => void document.documentElement.requestFullscreen?.()}><Icon name="max" /></button>
           </div>
         </header>
-        {readerMode !== "book" && <ReaderControls page={pageIndex} total={pages.length} speed={speed} zoom={zoom} pageMode={readerMode === "page"} onPage={(index) => void changePage(index, readerMode === "panel" ? 0 : -1)} onSpeed={setSpeed} onZoom={setZoom} onFit={(value) => { setFit(value); setZoomState(1); setPan({ x: 0, y: 0 }); }} />}
-        {imageError && <div className="reader-image-error" role="alert">{imageError}<button onClick={() => void changePage(pageIndex, panelIndex)}>Retry</button></div>}
+        {error && <div className="banner error floating" role="alert"><Icon name="alert" /><span>{error}</span><button className="icon-btn sm" aria-label="Dismiss message" onClick={() => setError("")}><Icon name="x" /></button></div>}
+        {imageError && <div className="banner error floating reader-image-error" role="alert"><Icon name="alert" /><span>{imageError}</span><button className="btn btn-sm" onClick={() => void changePage(pageIndex, panelIndex)}>Retry</button></div>}
         {readerMode === "book" ? (
-          <section className="book-stage">
-            {pages.map((bookPage) => <img key={bookPage.number} src={bookPage.image_url} alt={`${comic.title}, page ${bookPage.number}`} loading={bookPage.number < 3 ? "eager" : "lazy"} />)}
+          // A touch tap (not a scroll, which cancels the pointer) toggles the chrome.
+          <section className={`book-stage${comic.contentType === "webtoon" ? " webtoon" : ""}`} onPointerUp={(event) => { if (event.pointerType !== "mouse") toggleChrome(); }}>
+            {pages.map((bookPage) => <img id={`book-page-${bookPage.number}`} key={bookPage.number} src={bookPage.image_url} alt={`${comic.title}, page ${bookPage.number}`} width={bookPage.width} height={bookPage.height} style={{ width: `min(100%, 760px, ${bookPage.width}px)`, aspectRatio: `${bookPage.width} / ${bookPage.height}` }} loading={bookPage.number < 3 ? "eager" : "lazy"} />)}
           </section>
         ) : readerMode === "panel" ? (
-          <ReaderStage title={comic.title} page={page} mode="panel" panelIndex={panelIndex} showDebug={showFrameDebug} zoom={zoom} pan={pan} fit={fit} frameDuration={SPEEDS[speed].frame} pageDuration={SPEEDS[speed].page} onZoom={setZoom} onPan={setPan} onPrevious={() => navigateReader(-1)} onNext={() => navigateReader(1)} onFailure={setImageError} />
+          <ReaderStage title={comic.title} page={page} mode="panel" panelIndex={panelIndex} showDebug={showFrameDebug} zoom={zoom} pan={pan} fit={fit} rtl={rtlActive} frameDuration={SPEEDS[speed].frame} pageDuration={SPEEDS[speed].page} onZoom={setZoom} onPan={setPan} onStep={stepVisual} onTap={(pointerType) => { if (pointerType !== "mouse") toggleChrome(); }} onFailure={setImageError} />
         ) : (
-          <ReaderStage title={comic.title} page={page} mode="page" panelIndex={-1} showDebug={false} zoom={zoom} pan={pan} fit={fit} frameDuration={SPEEDS[speed].frame} pageDuration={SPEEDS[speed].page} onZoom={setZoom} onPan={setPan} onPrevious={() => navigateReader(-1)} onNext={() => navigateReader(1)} onFailure={setImageError} />
+          <ReaderStage title={comic.title} page={page} mode="page" panelIndex={-1} showDebug={false} zoom={zoom} pan={pan} fit={fit} rtl={rtlActive} frameDuration={SPEEDS[speed].frame} pageDuration={SPEEDS[speed].page} onZoom={setZoom} onPan={setPan} onStep={stepVisual} onTap={(pointerType) => { if (pointerType !== "mouse") toggleChrome(); }} onFailure={setImageError} />
         )}
-        {readerMode !== "book" && (
-          <nav className="reader-nav" aria-label="Reader navigation">
-            <button disabled={changingPage} onClick={() => navigateReader(-1)}>Previous</button>
-            <div className="progress"><i style={{ width: `${readerProgress(readerMode, pageIndex, panelIndex, pages) * 100}%` }} /></div>
-            <button disabled={changingPage} onClick={() => navigateReader(1)}>{changingPage ? "Loading..." : "Next"}</button>
-          </nav>
-        )}
+        {changingPage && <div className="loader" role="status" aria-label="Loading page" />}
+        <footer className="r-bottom" aria-label="Reader navigation" onFocus={wakeChrome}>
+          <ReaderControls page={pageIndex} total={pages.length} zoom={zoom} pageMode={readerMode === "page"} zoomControls={readerMode !== "book"} rtl={rtlActive} fit={fit} busy={busyNavigation} pageImage={(index) => pages[Math.max(0, Math.min(pages.length - 1, index))].image_url}
+            onPage={(index) => { if (readerMode === "book") { setPageIndex(index); scrollToBookPage(index); } else void changePage(index, readerMode === "panel" ? 0 : -1); }}
+            onZoom={setZoom} onFit={(value) => { setFit(value); setZoomState(1); setPan({ x: 0, y: 0 }); }} onPrevious={() => navigateReader(-1)} onNext={() => navigateReader(1)} />
+          <div className="r-progress" aria-hidden="true"><i style={{ width: `${readerProgress(readerMode, pageIndex, panelIndex, pages) * 100}%` }} /></div>
+        </footer>
+        {pagesOpen && <PagesDrawer pages={pages} current={pageIndex} onClose={() => setPagesOpen(false)} onSelect={(index) => {
+          setPagesOpen(false);
+          if (readerMode === "book") { setPageIndex(index); scrollToBookPage(index); }
+          else void changePage(index, readerMode === "panel" ? 0 : -1);
+        }} />}
+        {shortcutsDialog}
+        {toastStack}
       </main>
     );
   }
 
   return (
-    <main className="library-shell">
-      <header className="masthead">
-        <p className="eyebrow">Local comic archive</p>
-        <h1>Panel<br /><em>Reader</em></h1>
-        <p className="intro">Open a CBZ, CBR, or PDF, then read by guided frames, single pages, or the complete scrolling book.</p>
-        <label
-          className={`upload-button${uploading ? " is-importing" : ""}`}
-          style={{ "--border-progress": `${importProgress * 3.6}deg` } as CSSProperties}
-        >
-          <span>{uploading ? `${importPhase} ${importProgress}%` : "Import a comic"}</span>
-          <input
-            type="file"
-            accept=".cbz,.cbr,.pdf,application/vnd.comicbook+zip,application/vnd.comicbook-rar,application/pdf"
-            disabled={uploading}
-            onChange={upload}
-          />
-        </label>
-        <label className="import-type">Reading format<select value={importContentType} disabled={uploading} onChange={(event) => setImportContentType(event.target.value as typeof importContentType)}><option value="comic">Comic - left to right</option><option value="manga">Manga - right to left</option><option value="webtoon">Webtoon - vertical</option></select></label>
-        {error && <p className="error" role="alert">{error}</p>}
-      </header>
-      <section className="shelf" aria-label="Comic library">
-        <div className="section-heading"><span>Your shelf</span><span>{comics.length} volumes</span></div>
-        {comics.length === 0 ? (
-          <div className="empty"><span>01</span><p>Your first story starts with an import.</p></div>
-        ) : (
-          <div className="comic-grid">
-            {comics.map((item, index) => (
-              <article className="comic-card" key={item.id}>
-                <button className="card-open" onClick={() => void openComic(item)}>
-                  {item.cover_url && <img className="card-cover" src={item.cover_url} alt="" loading="lazy" />}
-                  <span className="card-shade" />
-                  <span className="card-number">{String(index + 1).padStart(2, "0")}</span>
-                  <span className="card-copy"><span className="card-title">{item.title}</span><span className="card-meta">{item.page_count} pages</span></span>
-                </button>
-                <button className="card-delete" aria-label={`Delete ${item.title}`} onClick={() => setPendingDelete(item)}>×</button>
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
+    <>
+      <Library
+        comics={comics}
+        progress={shelfProgress}
+        error={error}
+        onDismissError={() => setError("")}
+        uploading={uploading}
+        importProgress={importProgress}
+        importPhase={importPhase}
+        importName={importName}
+        importContentType={importContentType}
+        onImportContentType={setImportContentType}
+        onImport={(file) => void importFile(file)}
+        onOpen={(item, fromStart) => void openComic(comics.find((candidate) => candidate.id === item.id) ?? (item as Comic), fromStart)}
+        onDelete={(item) => setPendingDelete(comics.find((candidate) => candidate.id === item.id) ?? null)}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        dialogOpen={!!pendingDelete || shortcutsOpen}
+      />
       {pendingDelete && (
-        <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !deleting) setPendingDelete(null); }}>
-          <section className="delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-title" aria-describedby="delete-description">
-            <button className="dialog-close" aria-label="Close delete warning" disabled={deleting} onClick={() => setPendingDelete(null)}>×</button>
-            <p className="tool-kicker">Delete comic</p>
-            <h2 id="delete-title">Remove this comic?</h2>
-            <p id="delete-description"><strong>{pendingDelete.title}</strong> and its imported pages, frames, and reading progress will be permanently deleted.</p>
-            <div className="dialog-actions">
-              <button disabled={deleting} onClick={() => setPendingDelete(null)}>Close</button>
-              <button className="danger" disabled={deleting} onClick={() => void deleteComic()}>{deleting ? "Deleting..." : "Delete"}</button>
-            </div>
-          </section>
-        </div>
+        <Dialog className="delete-dialog" role="alertdialog" labelledBy="delete-title" describedBy="delete-description" onClose={() => { if (!deleting) setPendingDelete(null); }}>
+          <button className="icon-btn sm dialog-close" aria-label="Close delete warning" disabled={deleting} onClick={() => setPendingDelete(null)}><Icon name="x" /></button>
+          <div className="d-icon" aria-hidden="true"><Icon name="trash" /></div>
+          <p className="tool-kicker">Delete comic</p>
+          <h2 id="delete-title">Remove this comic?</h2>
+          <p id="delete-description"><strong>{pendingDelete.title}</strong> and its imported pages, frames, and reading progress will be permanently deleted.</p>
+          <div className="dialog-actions">
+            <button className="btn" data-autofocus disabled={deleting} onClick={() => setPendingDelete(null)}>Close</button>
+            <button className="btn btn-danger" disabled={deleting} onClick={() => void deleteComic()}>{deleting ? "Deleting..." : "Delete"}</button>
+          </div>
+        </Dialog>
       )}
-    </main>
+      {shortcutsDialog}
+      {toastStack}
+    </>
   );
 }
+
+const SHORTCUTS: Array<[string, ReactNode]> = [
+  ["Next frame / page", <><kbd>→</kbd><kbd>Space</kbd></>],
+  ["Previous frame / page", <><kbd>←</kbd><kbd>⇧ Space</kbd></>],
+  ["First / last page", <><kbd>Home</kbd><kbd>End</kbd></>],
+  ["Cycle reading mode", <kbd>M</kbd>],
+  ["Zoom in / out / reset", <><kbd>+</kbd><kbd>−</kbd><kbd>0</kbd></>],
+  ["Zoom", <><kbd>Wheel</kbd><kbd>Ctrl Wheel</kbd></>],
+  ["Pan / turn page", <><kbd>Drag</kbd><kbd>Swipe</kbd></>],
+  ["Panel outlines (panel mode)", <kbd>O</kbd>],
+  ["All pages", <kbd>P</kbd>],
+  ["Edit frames (panel mode)", <kbd>E</kbd>],
+  ["Hide / show controls", <kbd>H</kbd>],
+  ["Fullscreen / exit", <><kbd>F</kbd><kbd>Esc</kbd></>],
+  ["Go to typed page / cancel", <><kbd>Enter</kbd><kbd>Esc</kbd></>],
+  ["Search the library", <kbd>/</kbd>],
+  ["Show this list", <kbd>?</kbd>],
+];
+
+const EDITOR_SHORTCUTS: Array<[string, ReactNode]> = [
+  ["Undo / redo", <><kbd>Ctrl Z</kbd><kbd>Ctrl ⇧ Z</kbd></>],
+  ["Delete selected frames", <kbd>Del</kbd>],
+  ["New / duplicate frame", <><kbd>N</kbd><kbd>D</kbd></>],
+  ["Next / previous frame (on the canvas)", <><kbd>Tab</kbd><kbd>⇧ Tab</kbd></>],
+  ["Nudge frame (larger step)", <><kbd>←↑→↓</kbd><kbd>⇧</kbd></>],
+];
 
 function titleCase(value: string): string {
   return value ? value[0].toUpperCase() + value.slice(1) : "Processing";
 }
 
 function readerProgress(mode: ReaderMode, pageIndex: number, panelIndex: number, pages: Page[]): number {
-  if (mode === "page") return (pageIndex + 1) / pages.length;
+  if (mode !== "panel") return (pageIndex + 1) / pages.length;
   const completedBefore = pages.slice(0, pageIndex).reduce((sum, page) => sum + Math.max(1, activeFrames(page).length), 0);
   const total = pages.reduce((sum, page) => sum + Math.max(1, activeFrames(page).length), 0);
   return (completedBefore + panelIndex + 1) / total;

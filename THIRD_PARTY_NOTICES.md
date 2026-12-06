@@ -68,6 +68,15 @@ The Manga109-s terms were read from the project website. The gated license text 
 - **How it is distributed:** A frontend build bundles ONNX Runtime Web JavaScript and WebAssembly files into `frontend/dist/assets/`.
 - **Status:** The installed npm package does not include a `LICENSE` or third-party notices file. The MIT license text, its copyright line, and ONNX Runtime's own third-party notices for 1.31.1 have not yet been retrieved and reviewed. They must be added here before release.
 
+## Interface fonts (Fraunces, Plus Jakarta Sans)
+
+- **Components:** `@fontsource-variable/fraunces` 5.3.0 and `@fontsource-variable/plus-jakarta-sans` 5.3.0, pinned in `frontend/package.json` and `frontend/package-lock.json`.
+- **Copyright:**
+  - "Copyright 2020 The Fraunces Project Authors (github.com/undercasetype/Fraunces)".
+  - "Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans)".
+- **License:** SIL Open Font License, Version 1.1. The full text ships in each package's `LICENSE` file.
+- **How it is distributed:** a frontend build bundles the `.woff2` font files into `frontend/dist/assets/`. The fonts are served from the app's own origin, not from Google Fonts. OFL-1.1 allows bundling the fonts with software, provided the copyright notice and license are kept and the fonts are not sold on their own.
+
 ## Open questions (not formally reviewed)
 
 - Whether the Manga109-s attribution condition binds downstream redistributors such as Panel Reader, and whether carrying the attribution forward is enough to satisfy it.

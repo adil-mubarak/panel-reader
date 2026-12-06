@@ -45,7 +45,7 @@ CI does not run on `feat/deploy` pushes, because it triggers only on pushes to `
 - **Memory.** Peak memory is about 1 GB. Memory retained after a cancel (S7) is unproven, and the memory reduction from the worker changes is design-level only.
 - **Client-reported provenance.** Browser candidates are client-reported. Go validates their shape, confidence, and size, and the pinned model identity, but it cannot prove they came from the model.
 - **Node version.** The frontend tests need Node ≥ 22.18, for type stripping.
-- **External font request.** The production page loads Google Fonts, which is an external request.
+- **External font request.** The production page loads Google Fonts, which is an external request. Resolved on `feat/ui-redesign`: the fonts are bundled locally, and the production CSP no longer allows Google Fonts origins.
 - **No authentication.** The API has none; keep it on loopback (see the README).
 
 ## Remaining work before release approval
