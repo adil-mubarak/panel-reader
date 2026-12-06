@@ -2,9 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   APIRequestError,
+  BROWSER_DETECTION_REJECTIONS,
+  browserDetectionRejection,
+  COMIC_DETECTION_PROVIDER_KEY,
   DETECTION_PROVIDER_KEY,
+  detectionProviderKey,
   effectiveDetectionProvider,
   FrameRevisionConflictError,
+  isEmptyResultKeptFrames,
   persistDetectionProvider,
   readDetectionProvider,
   requestServerDetection,
@@ -13,6 +18,7 @@ import {
 } from "../src/reader/frames-api.ts";
 import { createBrowserDetectionRequest } from "../src/reader/inference/browser-detection.ts";
 import { decodeRfdetrPanelTensors } from "../src/reader/inference/decoder.ts";
+import { PINNED_BROWSER_MODELS } from "../src/reader/inference/manifest.ts";
 
 const MODEL = {
   modelId: "forkger/manga-panel-rfdetr",
@@ -64,11 +70,49 @@ test("server detection is the default provider and only an explicit browser choi
   assert.doesNotThrow(() => persistDetectionProvider({ getItem: () => null, setItem() { throw new Error("quota"); }, removeItem() {} }, "browser"));
 });
 
-test("browser provider applies only to manga content", () => {
+test("browser provider applies only to content types with a pinned browser default (manga, comic)", () => {
   assert.equal(effectiveDetectionProvider("manga", "browser"), "browser");
-  assert.equal(effectiveDetectionProvider("comic", "browser"), "server");
+  assert.equal(effectiveDetectionProvider("comic", "browser"), "browser");
   assert.equal(effectiveDetectionProvider("webtoon", "browser"), "server");
   assert.equal(effectiveDetectionProvider("manga", "server"), "server");
+  assert.equal(effectiveDetectionProvider("comic", "server"), "server");
+});
+
+test("comic rollback to server (defaults.comic = server) forces server even with a saved Comic opt-in", () => {
+  const rolledBack = { ...PINNED_BROWSER_MODELS, defaults: { ...PINNED_BROWSER_MODELS.defaults, comic: "server" } };
+  assert.equal(effectiveDetectionProvider("comic", "browser", rolledBack), "server");
+  assert.equal(effectiveDetectionProvider("manga", "browser", rolledBack), "browser");
+});
+
+test("preference keys are per content type: the existing Manga key never enables Comic", () => {
+  assert.equal(detectionProviderKey("manga"), "panel-reader:auto-detect-provider");
+  assert.equal(detectionProviderKey("comic"), "panel-reader:auto-detect-provider:comic");
+  assert.equal(detectionProviderKey("webtoon"), null);
+
+  const mangaOnly = memoryStorage({ [DETECTION_PROVIDER_KEY]: "browser" });
+  assert.equal(readDetectionProvider(mangaOnly, "manga"), "browser");
+  assert.equal(readDetectionProvider(mangaOnly), "browser", "the default content type is manga (Phase 2 call shape)");
+  assert.equal(readDetectionProvider(mangaOnly, "comic"), "server", "a Manga opt-in must not start a Comic model download");
+  assert.equal(readDetectionProvider(mangaOnly, "webtoon"), "server");
+
+  const storage = memoryStorage();
+  persistDetectionProvider(storage, "browser", "comic");
+  assert.deepEqual([...storage.values.keys()], [COMIC_DETECTION_PROVIDER_KEY]);
+  assert.equal(readDetectionProvider(storage, "comic"), "browser");
+  assert.equal(readDetectionProvider(storage, "manga"), "server", "a Comic opt-in does not enable Manga either");
+  persistDetectionProvider(storage, "server", "comic");
+  assert.equal(storage.values.size, 0);
+  persistDetectionProvider(storage, "browser", "webtoon");
+  assert.equal(storage.values.size, 0, "webtoon has no browser opt-in key");
+});
+
+test("422 rejection text keeps the Phase 2 Manga wording and names the Comic model for Comic pages", () => {
+  for (const code of Object.keys(BROWSER_DETECTION_REJECTIONS)) {
+    assert.equal(browserDetectionRejection(code), BROWSER_DETECTION_REJECTIONS[code]);
+    assert.match(browserDetectionRejection(code, "Comic")!, /on-device Comic detection/);
+  }
+  assert.equal(browserDetectionRejection("toString"), undefined);
+  assert.equal(browserDetectionRejection("invalid_content_type", "Comic"), undefined);
 });
 
 test("server detection posts to the existing detect route with reset only when requested", async () => {
@@ -102,6 +146,18 @@ test("browser detection sends reset=true only when the user confirmed replacing 
   const { fetcher, calls } = fakeFetch([json(200, { revision: 2, frames: [] })]);
   await submitBrowserDetection(fetcher, "/api/v1", "c1", 1, request, true);
   assert.equal(calls[0].url, "/api/v1/comics/c1/pages/1/browser-detection?reset=true");
+});
+
+test("an empty result on a page with frames (409 empty_candidates) is recognised as 'frames kept', not a conflict", async () => {
+  const request = createBrowserDetectionRequest(4, 10, 10, MODEL, []);
+  const { fetcher, calls } = fakeFetch([json(409, { error: { code: "empty_candidates", message: "An empty browser detection result cannot replace existing frames." } })]);
+  const cause = await submitBrowserDetection(fetcher, "/api/v1", "c1", 2, request, false).then(() => undefined, (error: unknown) => error);
+  assert.equal(isEmptyResultKeptFrames(cause), true);
+  assert.equal(cause instanceof FrameRevisionConflictError, false);
+  assert.equal(calls.length, 1);
+  assert.equal(isEmptyResultKeptFrames(new APIRequestError("x", 409, "manual_frames")), false);
+  assert.equal(isEmptyResultKeptFrames(new APIRequestError("x", 409, "revision_conflict")), false);
+  assert.equal(isEmptyResultKeptFrames(new Error("empty_candidates")), false);
 });
 
 test("manual-frame protection (409 manual_frames) surfaces the server message and does not reload or retry", async () => {

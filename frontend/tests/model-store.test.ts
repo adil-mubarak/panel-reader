@@ -6,6 +6,7 @@ import {
   CACHE_UNAVAILABLE_NOTE,
   CACHE_WRITE_FAILED_NOTE,
   openModelCache,
+  purgeUnpinnedModels,
   readVerifiedCachedModel,
   storeVerifiedModel,
   WEBGPU_EXECUTION_PROVIDER_ENABLED,
@@ -67,4 +68,34 @@ test("cache read errors fall back to a fresh download instead of failing", async
 
 test("download size disclosure rounds the manifest size", () => {
   assert.equal(approximateDownloadSize(120_592_688), "~121 MB");
+});
+
+test("cache purge removes only verified-model entries whose SHA-256 is not pinned", async () => {
+  const pinnedA = "a".repeat(64);
+  const pinnedB = "b".repeat(64);
+  const unpinned = "c".repeat(64);
+  const keys = [
+    `https://reader.test/__verified_panel_model__/${pinnedA}`,
+    `https://reader.test/__verified_panel_model__/${pinnedB.toUpperCase()}`,
+    `https://reader.test/__verified_panel_model__/${unpinned}`,
+    "https://reader.test/models/manga-panel-rfdetr.v1.json",
+  ];
+  const entries = new Set(keys);
+  const cache = {
+    keys: async () => [...entries].map((url) => new Request(url)),
+    delete: async (request: RequestInfo | URL) => entries.delete(typeof request === "string" ? request : (request as Request).url),
+  };
+  const deleted = await purgeUnpinnedModels(cache as unknown as Cache, new Set([pinnedA, pinnedB]));
+  assert.deepEqual(deleted, [keys[2]]);
+  assert.deepEqual([...entries], [keys[0], keys[1], keys[3]]);
+});
+
+test("cache purge is best effort: no cache, keys() failure, or delete failure never throws", async () => {
+  assert.deepEqual(await purgeUnpinnedModels(null, new Set()), []);
+  assert.deepEqual(await purgeUnpinnedModels({ keys: async () => { throw new Error("broken"); }, delete: async () => true } as unknown as Cache, new Set()), []);
+  const failingDelete = {
+    keys: async () => [new Request(`https://reader.test/__verified_panel_model__/${"d".repeat(64)}`)],
+    delete: async () => { throw new Error("locked"); },
+  };
+  assert.deepEqual(await purgeUnpinnedModels(failingDelete as unknown as Cache, new Set()), []);
 });

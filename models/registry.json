@@ -1,0 +1,62 @@
+{
+  "registryVersion": 1,
+  "defaults": {
+    "comic": "comic-c1",
+    "manga": "manga-b1",
+    "webtoon": "server"
+  },
+  "entries": [
+    {
+      "key": "manga-b1",
+      "status": "active",
+      "modelId": "forkger/manga-panel-rfdetr",
+      "revision": "0f3e11d",
+      "sha256": "38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29",
+      "sizeBytes": 120592688,
+      "file": "manga-panel-rfdetr-med-576.onnx",
+      "manifest": "/models/manga-panel-rfdetr.v1.json",
+      "manifestSchema": 1,
+      "family": "rfdetr-box",
+      "outputGeometry": "box",
+      "contentTypes": ["manga"],
+      "minConfidence": 0.4,
+      "maxCandidates": 300,
+      "source": {
+        "kind": "huggingface",
+        "repository": "forkger/manga-panel-rfdetr"
+      },
+      "licence": {
+        "spdx": "Apache-2.0",
+        "files": ["LICENSE", "NOTICE"],
+        "attribution": "Panel detection by Manga Panel Detector (forkger), trained on Manga109-s"
+      }
+    },
+    {
+      "key": "comic-c1",
+      "status": "active",
+      "modelId": "panel-reader/comic-panel-yolo11s-seg",
+      "revision": "a06a192",
+      "sha256": "d9cbfd053ffea0bd74a56471a1271eef367762b7ce466c58c8199483ef5394e9",
+      "sizeBytes": 40774824,
+      "file": "comic-panel-yolo11s-seg-1024.onnx",
+      "manifest": "/models/comic-panel-yolo11s-seg.v2.json",
+      "manifestSchema": 2,
+      "family": "yolo-seg",
+      "outputGeometry": "box",
+      "contentTypes": ["comic"],
+      "minConfidence": 0.6,
+      "maxCandidates": 300,
+      "source": {
+        "kind": "local",
+        "provenanceSha256": "a06a1927432c98483f57b24209856cd723d1a80021e91b932005e62475d3a68f",
+        "checkpointSha256": "0b9a8c6b3b859b06a81fe46deda2b21396f8a49b61759fc060fcabe47fb86461"
+      },
+      "licence": {
+        "spdx": "AGPL-3.0-only",
+        "files": ["LICENSE-ultralytics-AGPL-3.0", "NOTICE-comic-panel-yolo11s-seg"],
+        "attribution": "Panel detection fine-tuned from Ultralytics YOLO11s-seg (AGPL-3.0) on DCM772 annotations (personal use only)",
+        "usage": "personal-only"
+      }
+    }
+  ]
+}

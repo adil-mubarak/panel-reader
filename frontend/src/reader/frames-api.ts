@@ -1,5 +1,6 @@
 import type { FocusFrame } from "./engine/camera";
 import type { BrowserDetectionRequest } from "./inference/browser-detection";
+import { browserModelForContentType, PINNED_BROWSER_MODELS, type PinnedBrowserModelTable } from "./inference/manifest";
 
 /** Page-level frame state returned by the Go frame, detect, and browser-detection routes. */
 export interface PageFrameState {
@@ -18,29 +19,51 @@ export interface PageFrameState {
 }
 
 export type DetectionProvider = "server" | "browser";
+/** Manga opt-in key (Phase 2). Its meaning is unchanged: it never enables any other content type. */
 export const DETECTION_PROVIDER_KEY = "panel-reader:auto-detect-provider";
+/** Comic opt-in key (Phase 3). Separate so a Manga opt-in never starts a second model download for Comic. */
+export const COMIC_DETECTION_PROVIDER_KEY = "panel-reader:auto-detect-provider:comic";
 
 type ProviderStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
-/** Server detection is the default; only an explicit saved browser choice opts in. */
-export function readDetectionProvider(storage: ProviderStorage | undefined): DetectionProvider {
+/** The opt-in storage key for a content type, or null when that type has no browser provider key. */
+export function detectionProviderKey(contentType: string): string | null {
+  if (contentType === "manga") return DETECTION_PROVIDER_KEY;
+  if (contentType === "comic") return COMIC_DETECTION_PROVIDER_KEY;
+  return null;
+}
+
+/** Server detection is the default; only an explicit saved browser choice for this content type opts in. */
+export function readDetectionProvider(storage: ProviderStorage | undefined, contentType = "manga"): DetectionProvider {
+  const key = detectionProviderKey(contentType);
+  if (!key) return "server";
   try {
-    return storage?.getItem(DETECTION_PROVIDER_KEY) === "browser" ? "browser" : "server";
+    return storage?.getItem(key) === "browser" ? "browser" : "server";
   } catch {
     return "server";
   }
 }
 
-export function persistDetectionProvider(storage: ProviderStorage | undefined, provider: DetectionProvider): void {
+export function persistDetectionProvider(storage: ProviderStorage | undefined, provider: DetectionProvider, contentType = "manga"): void {
+  const key = detectionProviderKey(contentType);
+  if (!key) return;
   try {
-    if (provider === "browser") storage?.setItem(DETECTION_PROVIDER_KEY, "browser");
-    else storage?.removeItem(DETECTION_PROVIDER_KEY);
+    if (provider === "browser") storage?.setItem(key, "browser");
+    else storage?.removeItem(key);
   } catch { /* Private browsing may disable storage; the in-memory choice still applies. */ }
 }
 
-/** The browser provider only applies to Manga; other content always uses server detection. */
-export function effectiveDetectionProvider(contentType: string, preferred: DetectionProvider): DetectionProvider {
-  return contentType === "manga" ? preferred : "server";
+/**
+ * The browser provider applies only when the pinned table has an active browser default for the
+ * content type (manga → B1, comic → C1; webtoon stays server). `preferred` must be that content
+ * type's own saved choice.
+ */
+export function effectiveDetectionProvider(
+  contentType: string,
+  preferred: DetectionProvider,
+  table: PinnedBrowserModelTable = PINNED_BROWSER_MODELS,
+): DetectionProvider {
+  return browserModelForContentType(contentType, table) ? preferred : "server";
 }
 
 export class APIRequestError extends Error {
@@ -80,6 +103,14 @@ export async function readAPIError(response: Response, fallback: string): Promis
     if (typeof body?.error?.code === "string") code = body.error.code;
   } catch { /* Non-JSON error bodies (for example a proxy error page) keep the fallback message. */ }
   return new APIRequestError(message, response.status, code);
+}
+
+/**
+ * True when the Go route refused an empty browser result because the page already has
+ * frames (409 empty_candidates). Nothing was written; the existing frames are kept.
+ */
+export function isEmptyResultKeptFrames(cause: unknown): boolean {
+  return cause instanceof APIRequestError && cause.status === 409 && cause.code === "empty_candidates";
 }
 
 export function parsePageFrameState(value: unknown, source: string): PageFrameState {
@@ -127,6 +158,12 @@ export const BROWSER_DETECTION_REJECTIONS: Readonly<Record<string, string>> = Ob
   unsupported_aspect: "This page is wider or taller than a 2:1 aspect ratio, which on-device Manga detection does not support. Use server detection for this page.",
 });
 
+/** The 422 rejection text for a model label ("Manga" gives exactly BROWSER_DETECTION_REJECTIONS). */
+export function browserDetectionRejection(code: string, modelLabel = "Manga"): string | undefined {
+  if (!Object.hasOwn(BROWSER_DETECTION_REJECTIONS, code)) return undefined;
+  return BROWSER_DETECTION_REJECTIONS[code].replace("on-device Manga detection", `on-device ${modelLabel} detection`);
+}
+
 /** Submits browser-produced candidates to the Go route, which validates and persists them. */
 export async function submitBrowserDetection(
   fetcher: Fetcher,
@@ -135,6 +172,7 @@ export async function submitBrowserDetection(
   pageNumber: number,
   request: BrowserDetectionRequest,
   reset: boolean,
+  modelLabel = "Manga",
 ): Promise<PageFrameState> {
   const response = await fetcher(`${api}/comics/${encodeURIComponent(comicId)}/pages/${pageNumber}/browser-detection${reset ? "?reset=true" : ""}`, {
     method: "POST",
@@ -143,7 +181,7 @@ export async function submitBrowserDetection(
   });
   if (!response.ok) {
     const error = await readAPIError(response, "Could not submit browser panel candidates.");
-    const rejection = response.status === 422 && error.code ? BROWSER_DETECTION_REJECTIONS[error.code] : undefined;
+    const rejection = response.status === 422 && error.code ? browserDetectionRejection(error.code, modelLabel) : undefined;
     if (rejection) throw new APIRequestError(rejection, 422, error.code);
     throw await conflictOrError(fetcher, api, comicId, pageNumber, error);
   }

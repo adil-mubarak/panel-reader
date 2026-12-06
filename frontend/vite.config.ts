@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
@@ -74,10 +74,45 @@ function thirdPartyNotices(): Plugin {
   };
 }
 
+const modelsPublicDir = fileURLToPath(new URL("./public/models/", import.meta.url));
+const modelRegistrySource = fileURLToPath(new URL("../models/registry.json", import.meta.url));
+
+/**
+ * Build-time guard for OWNER_DECISIONS 31: warns (never fails) when the build copies an ONNX whose
+ * models/registry.json entry has licence.usage == "personal-only" into dist. Such a build must not
+ * be served beyond localhost or distributed.
+ */
+function personalOnlyModelWarning(): Plugin {
+  return {
+    name: "panel-reader-personal-only-model-warning",
+    apply: "build",
+    async buildStart() {
+      let entries: Array<{ key?: string; file?: string; licence?: { usage?: string; spdx?: string } }>;
+      try {
+        entries = JSON.parse(await readFile(modelRegistrySource, "utf8")).entries ?? [];
+      } catch {
+        return; // registry unreadable: nothing to check
+      }
+      for (const entry of entries) {
+        if (entry.licence?.usage !== "personal-only" || typeof entry.file !== "string") continue;
+        try {
+          await access(new URL(entry.file, `file://${modelsPublicDir}`));
+        } catch {
+          continue; // model not installed, so it is not emitted
+        }
+        this.warn(
+          `models/${entry.file} (registry entry "${entry.key}", ${entry.licence.spdx ?? "unknown licence"}) is licensed personal-only ` +
+            "and is being copied into dist/. Do not serve this build beyond localhost or distribute it (OWNER_DECISIONS 31).",
+        );
+      }
+    },
+  };
+}
+
 const apiProxyTarget = process.env.PANEL_READER_API_PROXY ?? "http://127.0.0.1:8080";
 
 export default defineConfig({
-  plugins: [react(), productionCsp(), thirdPartyNotices()],
+  plugins: [react(), productionCsp(), thirdPartyNotices(), personalOnlyModelWarning()],
   build: {
     // Never inline fonts as data: URIs; the production CSP only allows same-origin font files.
     assetsInlineLimit: (filePath) => (/\.woff2?$/.test(filePath) ? false : undefined),

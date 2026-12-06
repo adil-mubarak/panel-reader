@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { decodeRfdetrPanelTensors } from "./decoder.ts";
-import { checkMangaModelAvailability, createBrowserDetectionRequest } from "./browser-detection.ts";
-import { modelIdentity, validateMangaPanelManifest } from "./manifest.ts";
+import { checkMangaModelAvailability, checkModelAvailability, createBrowserDetectionRequest } from "./browser-detection.ts";
+import { browserModelForContentType, modelIdentity, validateMangaPanelManifest } from "./manifest.ts";
 
 const manifestPath = new URL("../../../public/models/manga-panel-rfdetr.v1.json", import.meta.url);
 
@@ -90,6 +90,33 @@ test("allows offline availability from the digest-keyed exact-size cache without
     });
     assert.equal(available.source.sha256, manifest.source.sha256);
     assert.equal(modelHeadRequested, false);
+  } finally {
+    if (previousCaches === undefined) delete globalThis.caches;
+    else Object.defineProperty(globalThis, "caches", { configurable: true, value: previousCaches });
+    if (previousLocation === undefined) delete globalThis.location;
+    else Object.defineProperty(globalThis, "location", { configurable: true, value: previousLocation });
+  }
+});
+
+test("Comic availability validates the v2 manifest, then HEAD-checks the same-origin C1 artifact size", async () => {
+  const v2Path = new URL("../../../public/models/comic-panel-yolo11s-seg.v2.json", import.meta.url);
+  const manifest = JSON.parse(await readFile(v2Path, "utf8"));
+  const previousCaches = globalThis.caches;
+  const previousLocation = globalThis.location;
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { open: async () => { throw new Error("no cache"); } } });
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { origin: "https://reader.test" } });
+  const requested = [];
+  try {
+    const entry = browserModelForContentType("comic");
+    const fetcher = (size) => async (url, init) => {
+      requested.push([url, init?.method ?? "GET"]);
+      if (url === "/models/comic-panel-yolo11s-seg.v2.json") return new Response(JSON.stringify(manifest), { status: 200 });
+      return new Response(null, { status: 200, headers: { "Content-Length": String(size) } });
+    };
+    const available = await checkModelAvailability(entry, fetcher(manifest.source.size_bytes));
+    assert.equal(available.schema_version, 2);
+    assert.deepEqual(requested[1], ["https://reader.test/models/comic-panel-yolo11s-seg-1024.onnx", "HEAD"]);
+    await assert.rejects(checkModelAvailability(entry, fetcher(manifest.source.size_bytes + 1)), /Same-origin Comic panel model size mismatch/);
   } finally {
     if (previousCaches === undefined) delete globalThis.caches;
     else Object.defineProperty(globalThis, "caches", { configurable: true, value: previousCaches });

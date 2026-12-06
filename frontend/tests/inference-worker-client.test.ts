@@ -135,3 +135,37 @@ test("user cancel rejects the deadline wrapper with AbortError and a finished ru
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(FakeWorker.instances[0].terminated, false, "a settled run's deadline must not stop the reused worker");
 });
+
+test("the worker request carries the model family: v1 → rfdetr-box, v2 → yolo-seg", async (t) => {
+  t.after(installBrowserStubs());
+  const { PanelInferenceWorker } = await import("../src/reader/inference/browser-detection.ts");
+  assert.equal(PanelInferenceWorker, MangaInferenceWorker, "the Phase 2 name stays an alias");
+  const client = new PanelInferenceWorker();
+  const v1 = { schema_version: 1 } as never;
+  const first = client.run(image, v1, new AbortController().signal, () => undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  const posted = FakeWorker.instances[0].posted as unknown as Array<{ type: string; family: string; manifest: unknown }>;
+  assert.equal(posted[0].type, "infer");
+  assert.equal(posted[0].family, "rfdetr-box");
+  assert.equal(posted[0].manifest, v1);
+  FakeWorker.instances[0].reply({ type: "result", candidates: [], provider: "wasm" });
+  await first;
+
+  const v2 = { schema_version: 2, family: "yolo-seg", content_types: ["comic"] } as never;
+  const second = client.run(image, v2, new AbortController().signal, () => undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(posted[1].family, "yolo-seg");
+  FakeWorker.instances[0].reply({ type: "error" });
+  await assert.rejects(second, /Browser Comic panel inference failed/);
+});
+
+test("Comic labels reach the deadline phase, timeout and aspect messages; Manga defaults are unchanged", async () => {
+  const { browserAspectError, inferenceDeadlinePhase, runWithInferenceDeadline } = await import("../src/reader/inference/browser-detection.ts");
+  assert.equal(inferenceDeadlinePhase("inference"), "running the Manga model");
+  assert.equal(inferenceDeadlinePhase("downloading", "Comic"), "downloading and verifying the Comic model");
+  assert.equal(browserAspectError(1000, 2500), "On-device Manga detection supports pages up to a 2:1 aspect ratio. Use server detection for this page.");
+  assert.match(browserAspectError(1000, 2500, "Comic")!, /^On-device Comic detection supports pages up to a 2:1/);
+  assert.equal(browserAspectError(1000, 2000, "Comic"), null, "the 2.0 bound is kept for C1");
+  const run = runWithInferenceDeadline(new AbortController().signal, () => new Promise(() => undefined), 20, "Comic");
+  await assert.rejects(run, /^Error: Browser Comic panel inference timed out/);
+});

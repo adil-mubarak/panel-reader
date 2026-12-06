@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "model_id": "panel-reader/comic-panel-yolo11s-seg",
+  "model_name": "Comic Panel Detector (YOLO11s-seg, DCM772 fine-tune)",
+  "family": "yolo-seg",
+  "content_types": ["comic"],
+  "output_geometry": "box",
+  "task": "object-detection",
+  "format": "onnx",
+  "source": {
+    "kind": "local",
+    "file_commit": "a06a192",
+    "revision_note": "No git or Hugging Face commit exists; the revision is the first 7 hex digits of the training provenance.json SHA-256. The ONNX SHA-256 remains the content identity.",
+    "file": "comic-panel-yolo11s-seg-1024.onnx",
+    "sha256": "d9cbfd053ffea0bd74a56471a1271eef367762b7ce466c58c8199483ef5394e9",
+    "size_bytes": 40774824,
+    "provenance_sha256": "a06a1927432c98483f57b24209856cd723d1a80021e91b932005e62475d3a68f",
+    "checkpoint_sha256": "0b9a8c6b3b859b06a81fe46deda2b21396f8a49b61759fc060fcabe47fb86461",
+    "opset": 17
+  },
+  "licence": {
+    "spdx": "AGPL-3.0-only",
+    "files": ["LICENSE-ultralytics-AGPL-3.0", "NOTICE-comic-panel-yolo11s-seg"],
+    "usage": "personal-only"
+  },
+  "attribution": "Panel detection fine-tuned from Ultralytics YOLO11s-seg (AGPL-3.0) on DCM772 annotations (personal use only)",
+  "training_data": {
+    "name": "DCM772",
+    "split": "v2 train+valid (test held out)",
+    "licence_note": "DCM772 annotations have no stated licence; personal use only pending the owner licence review."
+  },
+  "input": {
+    "name": "images",
+    "dtype": "float32",
+    "shape": [1, 3, 1024, 1024],
+    "layout": "NCHW",
+    "color_space": "RGB",
+    "scale": "pixel / 255.0",
+    "preprocessing": {
+      "resize_mode": "letterbox",
+      "size": 1024,
+      "pad_value": 114,
+      "center": true,
+      "scaleup": true,
+      "resample": "opencv_inter_linear_u8",
+      "rounding": "python_round_half_even"
+    }
+  },
+  "outputs": [
+    {
+      "name": "output0",
+      "dtype": "float32",
+      "shape": [1, 37, 21504],
+      "meaning": "channel-major per anchor: cx, cy, w, h in letterboxed input pixels; 1 already-sigmoid panel score; 32 mask coefficients"
+    },
+    {
+      "name": "output1",
+      "dtype": "float32",
+      "shape": [1, 32, 256, 256],
+      "meaning": "mask prototypes; computed by the graph but unused (output_geometry box)"
+    }
+  ],
+  "decoding": {
+    "score_channel": 4,
+    "threshold": 0.6,
+    "threshold_rule": "score > threshold",
+    "nms": {
+      "class_agnostic": true,
+      "iou": 0.7,
+      "suppress": "iou > threshold",
+      "pre_nms_top": 30000,
+      "max_det": 300
+    },
+    "geometry": "detection_head_box",
+    "box_output": "normalized xyxy clipped to [0, 1]"
+  },
+  "verification": {
+    "onnx_binary_hash_verified": true,
+    "reference": "ai-service/scripts/predict_yolo_seg_onnx.py (locked) via ai-service/scripts/yolo_seg_browser_reference.py",
+    "valid_split_at_threshold": {
+      "pages": 122,
+      "tp": 639,
+      "fp": 15,
+      "fn": 30
+    },
+    "browser_parity_verified": false,
+    "note": "Selected on DCM772 valid detection-head boxes; masks/polygons were not evaluated and are not shipped. Browser parity is not yet measured."
+  },
+  "runtime": {
+    "name": "onnxruntime",
+    "execution_provider": "CPUExecutionProvider",
+    "execution_mode": "ORT_SEQUENTIAL",
+    "intra_op_num_threads": 1,
+    "inter_op_num_threads": 1
+  }
+}
