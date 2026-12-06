@@ -195,3 +195,19 @@ The frontend `createBrowserDetectionRequest` source constructs the approved body
 The route's persisted `modelVersion` is `browser/forkger/manga-panel-rfdetr@0f3e11d+sha256:38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29`; frames use the existing `source`, `confidence`, and `modelVersion` fields.
 
 Integrated browser-to-route execution is **pending**. Backend and frontend test evidence are recorded in [BACKEND_COMPATIBILITY_REPORT.md](./BACKEND_COMPATIBILITY_REPORT.md) and [FRONTEND_TEST_REPORT.md](./FRONTEND_TEST_REPORT.md). See [CURRENT_API_CONTRACTS.md](../phase-0/CURRENT_API_CONTRACTS.md) for the existing API snapshot.
+
+## Comic browser detection (Phase 3, C1)
+
+The same route, `POST /api/v1/comics/{comicID}/pages/{pageNumber}/browser-detection`, now accepts a second pinned model. The body fields are unchanged. The backend selects a registry entry from the exact `(modelId, modelRevision, modelSha256)` triple (`backend/internal/app/browser_model_registry.go`, which tests require to equal `models/registry.json`). Each entry sets the content types it may write, a confidence floor and a candidate cap. Revoked or unknown triples return `400 invalid_detection`.
+
+| Entry | `modelId` | `modelRevision` | `modelSha256` | Content type | Confidence floor |
+|---|---|---|---|---|---|
+| `manga-b1` | `forkger/manga-panel-rfdetr` | `0f3e11d` | `38d42cd9…c37a29` (full value above) | `manga` | 0.4 |
+| `comic-c1` | `panel-reader/comic-panel-yolo11s-seg` | `a06a192` | `d9cbfd053ffea0bd74a56471a1271eef367762b7ce466c58c8199483ef5394e9` | `comic` | 0.6 |
+
+- **Per-model confidence message.** A candidate below the entry's floor, or above 1, returns `400 invalid_detection` with `Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between <floor> and 1.` where `<floor>` is `0.4` or `0.6`. The 0.4 text in the section above applies to the Manga model only.
+- **Content-type gate.** The stored `comics.content_type` must be in the entry's list; otherwise `400 invalid_content_type` with `This browser model does not support <type> pages.` A webtoon has no browser model.
+- **Persisted provenance.** `modelVersion` is `browser/<modelId>@<revision>+sha256:<sha256>` for the selected entry. The candidate cap (300), 1 MiB body limit, edge-input rules (including the 2.0 aspect bound) and revision checks are unchanged.
+- **Client opt-in.** The frontend stores the browser-provider choice per content type; server detection is the default and the only rollback for `comic`.
+- **Localhost only, personal use.** C1 is AGPL-3.0 weights trained on DCM772 annotations with no stated licence (owner decision 31). See [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md). Install the ONNX with `make browser-model-comic SOURCE=<path>`.
+- **Evidence.** Backend registry and route tests exist (`browser_model_registry_test.go`, `browser_detection_routes_test.go`); end-to-end reader execution and browser parity for C1 are not yet documented as verified.

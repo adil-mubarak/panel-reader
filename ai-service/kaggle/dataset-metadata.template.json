@@ -1,0 +1,9 @@
+{
+  "title": "DCM772 v2 train-valid (private)",
+  "id": "KAGGLE_USER/dcm772-v2-trainval",
+  "subtitle": "Panel Reader DCM772 split v2, train and valid only",
+  "description": "Private training package for Panel Reader. DCM772 split v2 train and valid pages only; the frozen test split is not included. DCM772 annotations carry no licence: personal use only. Do not make public.",
+  "isPrivate": true,
+  "licenses": [{"name": "other"}],
+  "keywords": []
+}

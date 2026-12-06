@@ -1,4 +1,4 @@
-.PHONY: help run debug debug-server backend backend-ai backend-structural frontend ai ai-build ai-local-build ai-local ai-health ai-venv dataset-prepare dataset-validate train-ai test build browser-model
+.PHONY: help run debug debug-server backend backend-ai backend-structural frontend ai ai-build ai-local-build ai-local ai-health ai-venv dataset-prepare dataset-validate train-ai test build browser-model browser-model-comic
 
 DATASET ?= ai-service/dataset.yaml
 DATASET_SOURCE ?=
@@ -24,6 +24,7 @@ help:
 		'make ai-local       Run local checkpoint inference in Docker' \
 		'make ai-health      Query the AI service health endpoint' \
 		'make browser-model   Fetch the pinned browser panel model and attribution files' \
+		'make browser-model-comic SOURCE=<path>   Install the local comic ONNX (offline, sha256-verified)' \
 		'make dataset-prepare DATASET_SOURCE=... DATASET_OUTPUT=...' \
 		'make dataset-validate DATASET=path/to/data.yaml' \
 		'make train-ai DATASET=... BASE=... EPOCHS=100 IMAGE_SIZE=1280 BATCH=8 DEVICE=0 FRACTION=1.0' \
@@ -75,6 +76,10 @@ ai-health:
 
 browser-model:
 	python3 scripts/fetch_browser_panel_model.py
+
+browser-model-comic:
+	@test -n "$(SOURCE)" || { echo 'usage: make browser-model-comic SOURCE=/path/to/best.onnx' >&2; exit 2; }
+	python3 scripts/install_local_browser_model.py --key comic-c1 --source "$(SOURCE)"
 
 ai-venv: ai-service/.venv/.requirements-local.stamp
 

@@ -57,6 +57,27 @@ Use this page to find project guidance and the audit and browser-inference migra
 - [Read-only security review](./phases/phase-2/SECURITY_REVIEW.md)
 - [Phase 2 completion report and gate decisions](./phases/phase-2/PHASE_2_COMPLETION_REPORT.md)
 
+## Phase 3 — Western comic detection (C1)
+
+**Status:** C1 (YOLO11s-seg) was selected for `comic` under a pre-registered rule and integrated for personal, localhost-only use. Release approval is not granted, and the evidence is limited to 5 Golden-Age books, Linux Chromium, and a noisy host, with proposed thresholds. See the [Phase 3 completion report](./phases/phase-3/PHASE_3_COMPLETION_REPORT.md) first.
+
+### Results and release record
+
+- [Phase 3 completion report](./phases/phase-3/PHASE_3_COMPLETION_REPORT.md)
+- [Model comparison (B0, B1, C1, C2)](./phases/phase-3/MODEL_COMPARISON.md)
+- [Model evaluation report](./phases/phase-3/MODEL_EVALUATION_REPORT.md)
+- [ONNX export and browser parity validation](./phases/phase-3/ONNX_EXPORT_VALIDATION.md)
+- [Model release manifest](./phases/phase-3/MODEL_RELEASE_MANIFEST.md)
+
+### Method, design and decisions
+
+- [Owner decisions](./phases/phase-3/OWNER_DECISIONS.md)
+- [Evaluation methodology proposal](./phases/phase-3/EVALUATION_METHODOLOGY_PROPOSAL.md)
+- [Candidate decision pre-registration](./phases/phase-3/CANDIDATE_DECISION_PREREGISTRATION.md)
+- [Model registry design](./phases/phase-3/MODEL_REGISTRY_DESIGN.md)
+- [Dataset split specification](./phases/phase-3/DATASET_SPLIT_SPEC.md) and [dataset quality report](./phases/phase-3/DATASET_QUALITY_REPORT.md)
+- [Kaggle training guide](./phases/phase-3/KAGGLE_TRAINING_GUIDE.md)
+
 ## Other engineering plans and handoffs
 
 - [Auto Detect handoff](./plans/AUTO_DETECT_HANDOFF.md)

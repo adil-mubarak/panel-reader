@@ -6,6 +6,7 @@ import { FocusFrame, defaultFrame, frameBounds } from "../engine/camera";
 import { FrameOverlay } from "../debug/FrameOverlay";
 import { FrameRevisionConflictError } from "../frames-api";
 import { approximateDownloadSize } from "../inference/model-store";
+import { browserModelLabel, type PinnedBrowserModelEntry } from "../inference/manifest";
 import { newRectanglePlacement } from "./frame-placement";
 import { saveThenNavigate } from "./editor-navigation";
 import { editorKeyAction, isTypingTarget } from "../reader-input";
@@ -29,7 +30,7 @@ interface DetectionReport {
   recoveredPanelCount?: number;
 }
 
-export function FrameEditor({ title, pageLabel, theme, onToggleTheme, image, initialFrames, reviewStatus, detectionReport, contentType, detectionProvider, localInferenceAvailable, localInferenceStatus, localModelSizeBytes, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel, onPreviousPage, onNextPage }: {
+export function FrameEditor({ title, pageLabel, theme, onToggleTheme, image, initialFrames, reviewStatus, detectionReport, contentType, browserModel, detectionProvider, localInferenceAvailable, localInferenceStatus, localModelSizeBytes, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel, onPreviousPage, onNextPage }: {
   title: string;
   pageLabel: string;
   theme: Theme;
@@ -39,6 +40,8 @@ export function FrameEditor({ title, pageLabel, theme, onToggleTheme, image, ini
   reviewStatus: string;
   detectionReport: DetectionReport;
   contentType: "comic" | "manga" | "webtoon";
+  /** Pinned browser model offered for this content type; null means server detection only. */
+  browserModel: PinnedBrowserModelEntry | null;
   detectionProvider: "server" | "browser";
   localInferenceAvailable: boolean;
   localInferenceStatus: string;
@@ -564,24 +567,20 @@ export function FrameEditor({ title, pageLabel, theme, onToggleTheme, image, ini
             {!detecting && detectionSummary && <p className="muted" role="status">{detectionSummary}</p>}
             {error && <p className="error" role="alert">{error}</p>}
           </section>}
-          {contentType === "manga" && <section className="panel-sec provider-settings">
+          {browserModel && browserModel.contentTypes.includes(contentType) && <section className="panel-sec provider-settings">
             <div className="sec-head"><h3>Detection</h3></div>
             <label className="field"><span>Auto detect provider</span>
               <select className="select" aria-label="Auto detect provider" aria-describedby="provider-help provider-credit" value={detectionProvider} disabled={detecting || saving} onChange={(event) => onDetectionProviderChange(event.target.value as "server" | "browser")}>
                 <option value="server">Server detection (default)</option>
-                <option value="browser" disabled={!localInferenceAvailable}>On-device Manga model</option>
+                <option value="browser" disabled={!localInferenceAvailable}>On-device {browserModelLabel(browserModel)} model</option>
               </select>
             </label>
             <small id="provider-help">
               {localInferenceAvailable
-                ? `On-device detection downloads the model once (${approximateDownloadSize(localModelSizeBytes ?? 120_592_688)}) and keeps it in this browser's storage. It runs locally; there is no server/cloud fallback on error.`
+                ? `On-device detection downloads the model once (${approximateDownloadSize(localModelSizeBytes ?? browserModel.sizeBytes)}) and keeps it in this browser's storage. It runs locally; there is no server/cloud fallback on error.`
                 : localInferenceStatus}
             </small>
-            <p className="provider-credit" id="provider-credit">
-              Panel detection by <a href="https://huggingface.co/forkger/manga-panel-rfdetr" target="_blank" rel="noopener noreferrer">Manga Panel Detector (forkger)</a>, trained on <a href="http://www.manga109.org/" target="_blank" rel="noopener noreferrer">Manga109-s</a>.
-              {" "}Fine-tuned from <a href="https://github.com/roboflow/rf-detr" target="_blank" rel="noopener noreferrer">RF-DETR</a> (Roboflow, Apache-2.0).
-              {" "}Model <a href="/models/LICENSE" target="_blank" rel="noopener">license</a> and <a href="/models/NOTICE" target="_blank" rel="noopener">notice</a>; full credits in <a href="/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">third-party notices</a>.
-            </p>
+            <ModelCredit model={browserModel} />
           </section>}
           <section className="panel-sec" style={blocked}>
             <div className="sec-head"><h3>Reading order</h3><span className="sec-count">{frames.length} frame{frames.length === 1 ? "" : "s"}</span></div>
@@ -646,4 +645,21 @@ function detectorLabel(version?: string) {
   if (version?.includes("roboflow")) return "AI detection";
   if (version?.includes("structural")) return "Structural detection";
   return "Detected";
+}
+
+/** Attribution for the pinned browser model, shown next to the provider choice (design §4.4). */
+function ModelCredit({ model }: { model: PinnedBrowserModelEntry }) {
+  if (model.family === "yolo-seg") {
+    const [licenceFile, noticeFile] = model.licence.files;
+    return <p className="provider-credit" id="provider-credit">
+      Panel detection fine-tuned from <a href="https://github.com/ultralytics/ultralytics" target="_blank" rel="noopener noreferrer">Ultralytics YOLO11s-seg</a> (AGPL-3.0) on <a href="https://github.com/nhuvan/dcm772" target="_blank" rel="noopener noreferrer">DCM772</a> annotations.
+      {" "}The model is licensed under the GNU AGPL-3.0; the DCM772 annotations have no stated licence. <strong>Personal use only.</strong>
+      {" "}Model <a href={`/models/${licenceFile}`} target="_blank" rel="noopener">AGPL-3.0 license</a> and <a href={`/models/${noticeFile}`} target="_blank" rel="noopener">notice</a>; full credits in <a href="/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">third-party notices</a>.
+    </p>;
+  }
+  return <p className="provider-credit" id="provider-credit">
+    Panel detection by <a href="https://huggingface.co/forkger/manga-panel-rfdetr" target="_blank" rel="noopener noreferrer">Manga Panel Detector (forkger)</a>, trained on <a href="http://www.manga109.org/" target="_blank" rel="noopener noreferrer">Manga109-s</a>.
+    {" "}Fine-tuned from <a href="https://github.com/roboflow/rf-detr" target="_blank" rel="noopener noreferrer">RF-DETR</a> (Roboflow, Apache-2.0).
+    {" "}Model <a href="/models/LICENSE" target="_blank" rel="noopener">license</a> and <a href="/models/NOTICE" target="_blank" rel="noopener">notice</a>; full credits in <a href="/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">third-party notices</a>.
+  </p>;
 }

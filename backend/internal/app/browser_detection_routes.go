@@ -17,9 +17,12 @@ const (
 	browserDetectionModelRevision = "0f3e11d"
 	browserDetectionModelSHA256   = "38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29"
 	browserDetectionModelVersion  = "browser/" + browserDetectionModelID + "@" + browserDetectionModelRevision + "+sha256:" + browserDetectionModelSHA256
+	// browserDetectionMaxCandidates is the hard request cap; each registry entry
+	// may lower it with its own MaxCandidates.
 	browserDetectionMaxCandidates = 300
-	// browserDetectionMinConfidence matches the manifest/decoder panel threshold;
-	// the browser decoder never emits candidates below it.
+	// browserDetectionMinConfidence is the manga-b1 entry's floor and matches its
+	// manifest/decoder panel threshold; the browser decoder never emits
+	// candidates below it. Other entries carry their own floor.
 	browserDetectionMinConfidence = 0.4
 	// browserDetectionMinSidePixels is the smallest accepted candidate side, in
 	// stored page pixels.
@@ -126,9 +129,9 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_detection", "A revision, image dimensions, coordinate space, model identity, and candidates are required.")
 		return
 	}
+	model, known := lookupBrowserModel(request.ModelID, request.ModelRevision, request.ModelSHA256)
 	if request.Revision < 0 || request.ImageWidth <= 0 || request.ImageHeight <= 0 || request.CoordinateSpace != "normalized_page" ||
-		request.ModelID != browserDetectionModelID || request.ModelRevision != browserDetectionModelRevision || request.ModelSHA256 != browserDetectionModelSHA256 ||
-		request.Candidates == nil || len(request.Candidates) > browserDetectionMaxCandidates {
+		!known || request.Candidates == nil || len(request.Candidates) > min(model.MaxCandidates, browserDetectionMaxCandidates) {
 		writeError(w, http.StatusBadRequest, "invalid_detection", "Browser detection metadata or candidate count is invalid.")
 		return
 	}
@@ -136,9 +139,10 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 		if !finite(candidate.X, candidate.Y, candidate.Width, candidate.Height, candidate.Confidence) ||
 			candidate.X < 0 || candidate.Y < 0 || candidate.Width <= 0 || candidate.Height <= 0 ||
 			candidate.X+candidate.Width > 1 || candidate.Y+candidate.Height > 1 ||
-			candidate.Confidence < browserDetectionMinConfidence || candidate.Confidence > 1 ||
+			candidate.Confidence < model.MinConfidence || candidate.Confidence > 1 ||
 			candidate.Width*float64(request.ImageWidth) < browserDetectionMinSidePixels || candidate.Height*float64(request.ImageHeight) < browserDetectionMinSidePixels {
-			writeError(w, http.StatusBadRequest, "invalid_detection", "Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between 0.4 and 1.")
+			writeError(w, http.StatusBadRequest, "invalid_detection", "Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between "+
+				strconv.FormatFloat(model.MinConfidence, 'f', -1, 64)+" and 1.")
 			return
 		}
 	}
@@ -163,8 +167,10 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "database_error", "Could not load page.")
 		return
 	}
-	if contentType != "manga" {
-		writeError(w, http.StatusBadRequest, "invalid_content_type", "Browser detection is only supported for manga pages.")
+	// The stored content type gates the model: a page may only receive frames
+	// from an entry that lists its type, checked before any write.
+	if !model.supportsContentType(contentType) {
+		writeError(w, http.StatusBadRequest, "invalid_content_type", "This browser model does not support "+contentType+" pages.")
 		return
 	}
 	if !a.checkBrowserInferencePage(w, imagePath, width, height) {
@@ -198,7 +204,7 @@ func (a *App) submitBrowserDetection(w http.ResponseWriter, r *http.Request) {
 	for i, candidate := range request.Candidates {
 		frame := defaultFrame(i + 1)
 		frame.X, frame.Y, frame.Width, frame.Height = candidate.X, candidate.Y, candidate.Width, candidate.Height
-		frame.Confidence, frame.ModelVersion = candidate.Confidence, browserDetectionModelVersion
+		frame.Confidence, frame.ModelVersion = candidate.Confidence, model.ModelVersion()
 		frames[i] = frame
 	}
 	sortDetectedPanels(frames, direction)

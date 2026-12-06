@@ -309,3 +309,267 @@ func submitBrowserDetectionRequest(t *testing.T, a *App, path string, request br
 	a.Handler().ServeHTTP(response, newLocalRequest(http.MethodPost, path, bytes.NewReader(body)))
 	return response
 }
+
+// browserDetectionRequestFor returns a valid empty request carrying a pinned
+// entry's identity triple.
+func browserDetectionRequestFor(model browserModel) browserDetectionRequest {
+	request := validBrowserDetectionRequest()
+	request.ModelID, request.ModelRevision, request.ModelSHA256 = model.ModelID, model.Revision, model.SHA256
+	return request
+}
+
+func browserErrorBody(t *testing.T, response *httptest.ResponseRecorder) (code, message string) {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("error body is not JSON: %v (%s)", err, response.Body.String())
+	}
+	return body.Error.Code, body.Error.Message
+}
+
+func TestSubmitBrowserDetectionPersistsComicModelCandidatesInReadingOrder(t *testing.T) {
+	comic := browserModelByKey(t, "comic-c1")
+	a := newBrowserDetectionTestApp(t, "comic", "ltr")
+	request := browserDetectionRequestFor(comic)
+	// Submitted out of reading order: bottom row first, right panel before left.
+	request.Candidates = []browserDetectionCandidate{
+		{X: .1, Y: .6, Width: .8, Height: .3, Confidence: .7},
+		{X: .55, Y: .1, Width: .35, Height: .4, Confidence: .95},
+		{X: .1, Y: .1, Width: .35, Height: .4, Confidence: .61},
+	}
+	response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	var result framesResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	wantX := []float64{.1, .55, .1}
+	wantY := []float64{.1, .1, .6}
+	if result.Revision != 1 || len(result.Frames) != len(wantX) {
+		t.Fatalf("response = %#v", result)
+	}
+	for i, frame := range result.Frames {
+		if frame.X != wantX[i] || frame.Y != wantY[i] || frame.Order != i+1 {
+			t.Errorf("frame %d at (%v, %v) order %d; want (%v, %v) order %d", i, frame.X, frame.Y, frame.Order, wantX[i], wantY[i], i+1)
+		}
+		if frame.ModelVersion != comic.ModelVersion() || frame.Source != "detected" || frame.ShapeType != "rectangle" || frame.FrameType != "panel" {
+			t.Errorf("frame %d metadata = %#v", i, frame)
+		}
+	}
+	if state := loadBrowserPageState(t, a); state.Revision != 1 || state.FrameCount != 3 ||
+		state.Versions != strings.Join([]string{comic.ModelVersion(), comic.ModelVersion(), comic.ModelVersion()}, ",") {
+		t.Fatalf("persisted state = %#v", state)
+	}
+}
+
+func TestSubmitBrowserDetectionGatesModelByStoredContentType(t *testing.T) {
+	manga := browserModelByKey(t, "manga-b1")
+	comic := browserModelByKey(t, "comic-c1")
+	tests := []struct {
+		name        string
+		model       browserModel
+		contentType string
+	}{
+		{"comic model on manga page", comic, "manga"},
+		{"comic model on webtoon page", comic, "webtoon"},
+		{"manga model on comic page", manga, "comic"},
+		{"manga model on webtoon page", manga, "webtoon"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			a := newBrowserDetectionTestApp(t, test.contentType, "ltr")
+			before := loadBrowserPageState(t, a)
+			request := browserDetectionRequestFor(test.model)
+			request.Candidates = []browserDetectionCandidate{{X: .1, Y: .1, Width: .3, Height: .3, Confidence: .8}}
+			response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+			code, message := browserErrorBody(t, response)
+			if response.Code != http.StatusBadRequest || code != "invalid_content_type" {
+				t.Fatalf("status = %d, body = %s; want 400 invalid_content_type", response.Code, response.Body.String())
+			}
+			if want := "This browser model does not support " + test.contentType + " pages."; message != want {
+				t.Errorf("message = %q, want %q", message, want)
+			}
+			if after := loadBrowserPageState(t, a); after != before {
+				t.Fatalf("rejected request changed state: before %#v after %#v", before, after)
+			}
+		})
+	}
+}
+
+func TestSubmitBrowserDetectionAppliesPerModelConfidenceFloor(t *testing.T) {
+	manga := browserModelByKey(t, "manga-b1")
+	comic := browserModelByKey(t, "comic-c1")
+	const phase2Message = "Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between 0.4 and 1."
+	tests := []struct {
+		name        string
+		model       browserModel
+		contentType string
+		confidence  float64
+		wantMessage string // empty means accepted
+	}{
+		{"comic below floor", comic, "comic", .59, "Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between 0.6 and 1."},
+		{"comic at floor", comic, "comic", .6, ""},
+		{"comic manga floor no longer enough", comic, "comic", .4, "Candidates must be finite, within normalized page bounds, at least one page pixel per side, and have confidence between 0.6 and 1."},
+		// The manga-b1 message is part of the Phase 2 400 body and must not change.
+		{"manga below floor", manga, "manga", .39, phase2Message},
+		{"manga at floor", manga, "manga", .4, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			a := newBrowserDetectionTestApp(t, test.contentType, "ltr")
+			before := loadBrowserPageState(t, a)
+			request := browserDetectionRequestFor(test.model)
+			request.Candidates = []browserDetectionCandidate{{X: .1, Y: .1, Width: .3, Height: .3, Confidence: test.confidence}}
+			response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+			if test.wantMessage == "" {
+				if response.Code != http.StatusOK {
+					t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+				}
+				return
+			}
+			code, message := browserErrorBody(t, response)
+			if response.Code != http.StatusBadRequest || code != "invalid_detection" || message != test.wantMessage {
+				t.Fatalf("status = %d, body = %s; want 400 invalid_detection %q", response.Code, response.Body.String(), test.wantMessage)
+			}
+			if after := loadBrowserPageState(t, a); after != before {
+				t.Fatalf("rejected request changed state: before %#v after %#v", before, after)
+			}
+		})
+	}
+}
+
+func TestSubmitBrowserDetectionRejectsMixedIdentityTriples(t *testing.T) {
+	manga := browserModelByKey(t, "manga-b1")
+	comic := browserModelByKey(t, "comic-c1")
+	tests := []struct {
+		name   string
+		mutate func(*browserDetectionRequest)
+	}{
+		{"comic id with manga digest", func(r *browserDetectionRequest) { r.ModelSHA256 = manga.SHA256 }},
+		{"comic id with manga revision", func(r *browserDetectionRequest) { r.ModelRevision = manga.Revision }},
+		{"manga id with comic revision and digest", func(r *browserDetectionRequest) { r.ModelID = manga.ModelID }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			a := newBrowserDetectionTestApp(t, "comic", "ltr")
+			before := loadBrowserPageState(t, a)
+			request := browserDetectionRequestFor(comic)
+			request.Candidates = []browserDetectionCandidate{{X: .1, Y: .1, Width: .3, Height: .3, Confidence: .8}}
+			test.mutate(&request)
+			response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+			if response.Code != http.StatusBadRequest || browserErrorCode(t, response) != "invalid_detection" {
+				t.Fatalf("status = %d, body = %s; want 400 invalid_detection", response.Code, response.Body.String())
+			}
+			if after := loadBrowserPageState(t, a); after != before {
+				t.Fatalf("rejected request changed state: before %#v after %#v", before, after)
+			}
+		})
+	}
+}
+
+func TestSubmitBrowserDetectionHonoursModelStatus(t *testing.T) {
+	comic := browserModelByKey(t, "comic-c1")
+	for _, test := range []struct {
+		status   browserModelStatus
+		wantCode int
+	}{
+		{browserModelDeprecated, http.StatusOK},
+		{browserModelRevoked, http.StatusBadRequest},
+	} {
+		t.Run(string(test.status), func(t *testing.T) {
+			model := comic
+			model.Status = test.status
+			withBrowserModels(t, []browserModel{browserModelByKey(t, "manga-b1"), model})
+			a := newBrowserDetectionTestApp(t, "comic", "ltr")
+			before := loadBrowserPageState(t, a)
+			request := browserDetectionRequestFor(comic)
+			request.Candidates = []browserDetectionCandidate{{X: .1, Y: .1, Width: .3, Height: .3, Confidence: .8}}
+			response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+			if response.Code != test.wantCode {
+				t.Fatalf("status = %d, body = %s; want %d", response.Code, response.Body.String(), test.wantCode)
+			}
+			if test.wantCode == http.StatusOK {
+				if state := loadBrowserPageState(t, a); state.Versions != comic.ModelVersion() {
+					t.Fatalf("deprecated model stored versions %q", state.Versions)
+				}
+				return
+			}
+			if browserErrorCode(t, response) != "invalid_detection" {
+				t.Fatalf("body = %s; want invalid_detection", response.Body.String())
+			}
+			if after := loadBrowserPageState(t, a); after != before {
+				t.Fatalf("revoked identity changed state: before %#v after %#v", before, after)
+			}
+		})
+	}
+}
+
+func TestSubmitBrowserDetectionAppliesPerModelCandidateCap(t *testing.T) {
+	comic := browserModelByKey(t, "comic-c1")
+	capped := comic
+	capped.MaxCandidates = 2
+	withBrowserModels(t, []browserModel{capped})
+	a := newBrowserDetectionTestApp(t, "comic", "ltr")
+	request := browserDetectionRequestFor(comic)
+	candidate := browserDetectionCandidate{X: .1, Y: .1, Width: .3, Height: .3, Confidence: .8}
+	request.Candidates = []browserDetectionCandidate{candidate, candidate, candidate}
+	response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+	if response.Code != http.StatusBadRequest || browserErrorCode(t, response) != "invalid_detection" {
+		t.Fatalf("status = %d, body = %s; want 400 invalid_detection", response.Code, response.Body.String())
+	}
+	request.Candidates = request.Candidates[:2]
+	if response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request); response.Code != http.StatusOK {
+		t.Fatalf("at-cap status = %d, body = %s", response.Code, response.Body.String())
+	}
+}
+
+// The Phase 2 raster rules (aspect ≤ 2.0, EXIF orientation 1, no CMYK) apply
+// unchanged to comic pages submitted with the comic model.
+func TestSubmitBrowserDetectionEdgeRulesApplyToComicPages(t *testing.T) {
+	comic := browserModelByKey(t, "comic-c1")
+	baseline := readEdgeFixture(t, "baseline_rgb.jpg")
+	cases := []struct {
+		name          string
+		contents      []byte
+		width, height int
+		wantCode      string
+	}{
+		{"baseline RGB JPEG", baseline, 1000, 1500, ""},
+		{"orientation 6", readEdgeFixture(t, "exif_orientation_6.jpg"), 1500, 1000, "unsupported_orientation"},
+		{"CMYK JPEG", readEdgeFixture(t, "cmyk.jpg"), 1000, 1500, "unsupported_color_model"},
+		{"aspect exactly 2.0", headerOnlyPNG(1000, 2000), 1000, 2000, ""},
+		{"aspect above 2.0", headerOnlyPNG(2001, 1000), 2001, 1000, "unsupported_aspect"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			a := newEdgeRuleApp(t, test.contents, test.width, test.height)
+			if _, err := a.db.Exec(`UPDATE comics SET content_type='comic',reading_direction='ltr' WHERE id='browser-test'`); err != nil {
+				t.Fatal(err)
+			}
+			before := loadBrowserPageState(t, a)
+			request := browserDetectionRequestFor(comic)
+			request.ImageWidth, request.ImageHeight = test.width, test.height
+			request.Candidates = []browserDetectionCandidate{{X: .1, Y: .1, Width: .3, Height: .3, Confidence: .8}}
+			response := submitBrowserDetectionRequest(t, a, browserDetectionTestPath, request)
+			if test.wantCode == "" {
+				if response.Code != http.StatusOK {
+					t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+				}
+				return
+			}
+			if response.Code != http.StatusUnprocessableEntity || browserErrorCode(t, response) != test.wantCode {
+				t.Fatalf("status = %d, body = %s; want 422 %s", response.Code, response.Body.String(), test.wantCode)
+			}
+			if after := loadBrowserPageState(t, a); after != before {
+				t.Fatalf("rejected detection changed state: before %#v after %#v", before, after)
+			}
+		})
+	}
+}

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test:inference": "node --experimental-loader ./src/reader/inference/node-test-loader.mjs --test src/reader/inference/inference-contract.test.mjs tests/inference-geometry.test.ts tests/frames-api.test.ts tests/inference-worker-client.test.ts tests/model-store.test.ts tests/model-pin.test.ts tests/pil-resample.test.ts tests/editor-labels.test.ts tests/edge-rules.test.ts tests/reader-input.test.ts"
+    "test:inference": "node --experimental-loader ./src/reader/inference/node-test-loader.mjs --test src/reader/inference/inference-contract.test.mjs tests/inference-geometry.test.ts tests/frames-api.test.ts tests/inference-worker-client.test.ts tests/model-store.test.ts tests/model-pin.test.ts tests/model-registry.test.ts tests/pil-resample.test.ts tests/editor-labels.test.ts tests/edge-rules.test.ts tests/reader-input.test.ts tests/letterbox.test.ts tests/yolo-decoder.test.ts"
   },
   "dependencies": {
     "@fontsource-variable/fraunces": "5.3.0",

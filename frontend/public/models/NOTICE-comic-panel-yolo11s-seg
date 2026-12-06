@@ -1,0 +1,31 @@
+Comic Panel Detector (YOLO11s-seg, DCM772 fine-tune)
+Model id:        panel-reader/comic-panel-yolo11s-seg
+Revision:        a06a192 (first 7 hex digits of the training provenance.json SHA-256)
+File:            comic-panel-yolo11s-seg-1024.onnx (40,774,824 bytes, ONNX opset 17)
+SHA-256:         d9cbfd053ffea0bd74a56471a1271eef367762b7ce466c58c8199483ef5394e9
+Provenance SHA-256: a06a1927432c98483f57b24209856cd723d1a80021e91b932005e62475d3a68f
+Checkpoint (best.pt) SHA-256: 0b9a8c6b3b859b06a81fe46deda2b21396f8a49b61759fc060fcabe47fb86461
+
+This model was fine-tuned from Ultralytics YOLO11s-seg, which is licensed under
+the GNU Affero General Public License v3.0 (AGPL-3.0-only).
+https://github.com/ultralytics/ultralytics
+The full licence text is in LICENSE-ultralytics-AGPL-3.0, next to this file.
+
+It was fine-tuned on annotations of the DCM772 comic dataset (train and valid
+splits of the Panel Reader "v2" revision; the test split was held out).
+Annotations: https://gitlab.univ-lr.fr/crigau02/dcm-dataset
+Images: https://github.com/nhuvan/dcm772
+The DCM772 annotations have NO STATED LICENCE.
+
+Usage restriction (project owner decision 31): PERSONAL USE ONLY. Keep the app
+that serves this model on localhost. Do not host, share or redistribute the
+model, or a build that contains it, until an AGPL-3.0 and DCM772 licence review
+has been completed.
+
+Corresponding source: the training code is in the Panel Reader repository under
+ai-service/kaggle/ (c1_yolo11_seg.py and kaggle_runtime.py). Its run record
+(provenance.json, whose SHA-256 is given above) lists the dataset archive hash,
+base-weight source and hash, library versions, and checkpoint and ONNX hashes.
+
+Anyone who redistributes this model, in any format, must keep this NOTICE and
+LICENSE-ultralytics-AGPL-3.0 with it.

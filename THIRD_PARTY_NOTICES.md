@@ -4,7 +4,7 @@ This file records third-party components used by Panel Reader's experimental, op
 
 > **Legal review status: formal review waived by the project owner (2026-12-05).** The owner accepted the license and dataset terms as researched (model Apache-2.0 with its NOTICE, Manga109-s attribution, RF-DETR Apache-2.0, onnxruntime-web MIT) and chose not to commission a formal legal review. These notices are provided for attribution and record-keeping; they are not legal advice and do not certify compliance. Release approval for browser inference is tracked separately in the Phase 2 completion report. See [Open questions](#open-questions-not-formally-reviewed).
 
-The file covers only the browser-inference components. Other application dependencies are not yet listed here.
+The file covers only the browser-inference components (including the C1 comic model, whose licence status differs from the others; see its entry). Other application dependencies are not yet listed here.
 
 ## Manga Panel Detector (`forkger/manga-panel-rfdetr`)
 
@@ -77,6 +77,18 @@ The Manga109-s terms were read from the project website. The gated license text 
 - **License:** SIL Open Font License, Version 1.1. The full text ships in each package's `LICENSE` file.
 - **How it is distributed:** a frontend build bundles the `.woff2` font files into `frontend/dist/assets/`. The fonts are served from the app's own origin, not from Google Fonts. OFL-1.1 allows bundling the fonts with software, provided the copyright notice and license are kept and the fonts are not sold on their own.
 
+## Comic Panel Detector (`panel-reader/comic-panel-yolo11s-seg`, C1)
+
+- **Component:** Comic Panel Detector, YOLO11s-seg fine-tuned on DCM772 annotations, ONNX file `comic-panel-yolo11s-seg-1024.onnx`. Used for Western `comic` pages in the opt-in browser inference path. Manga keeps the Manga Panel Detector above.
+- **Source:** trained locally on Kaggle with the code in [`ai-service/kaggle/`](./ai-service/kaggle/). It has no public download URL. Revision `a06a192` is the first 7 hex digits of the training `provenance.json` SHA-256.
+- **Artifact identity:** 40,774,824 bytes, SHA-256 `d9cbfd053ffea0bd74a56471a1271eef367762b7ce466c58c8199483ef5394e9`. Provenance SHA-256 `a06a1927432c98483f57b24209856cd723d1a80021e91b932005e62475d3a68f`; checkpoint (`best.pt`) SHA-256 `0b9a8c6b3b859b06a81fe46deda2b21396f8a49b61759fc060fcabe47fb86461`. The identity is recorded in `frontend/public/models/comic-panel-yolo11s-seg.v2.json` and `models/registry.json`.
+- **License:** GNU Affero General Public License v3.0 (AGPL-3.0-only), inherited from Ultralytics YOLO11s-seg (<https://github.com/ultralytics/ultralytics>). The full text is in [`frontend/public/models/LICENSE-ultralytics-AGPL-3.0`](./frontend/public/models/LICENSE-ultralytics-AGPL-3.0), copied verbatim from the `ultralytics` 8.3.176 wheel metadata (file SHA-256 `0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0`). It was not downloaded.
+- **Notice:** [`frontend/public/models/NOTICE-comic-panel-yolo11s-seg`](./frontend/public/models/NOTICE-comic-panel-yolo11s-seg) must stay with the model.
+- **Training data:** DCM772 (annotations: <https://gitlab.univ-lr.fr/crigau02/dcm-dataset>; images: <https://github.com/nhuvan/dcm772>, pinned at `a0f1971a…`). The DCM772 annotations have **no stated licence**. Panel Reader does not include or redistribute DCM772 images or annotations.
+- **Usage restriction:** **personal use only** (owner decisions 30 and 31). The app with this model stays localhost-only. Nothing technical enforces this: `npm run build` copies the installed ONNX into `frontend/dist/models/`, so serving `dist` beyond localhost would redistribute the model.
+- **Corresponding source:** the training code is in `ai-service/kaggle/`; the provenance hashes above identify the exact run.
+- **How it is distributed:** the ONNX file is not committed and is ignored by `.gitignore`. Install it offline with `make browser-model-comic SOURCE=/path/to/best.onnx`, which checks the pinned size and SHA-256. The licence and notice files are committed.
+
 ## Open questions (not formally reviewed)
 
 - Whether the Manga109-s attribution condition binds downstream redistributors such as Panel Reader, and whether carrying the attribution forward is enough to satisfy it.
@@ -85,3 +97,5 @@ The Manga109-s terms were read from the project website. The gated license text 
 - The gated Hugging Face Manga109-s license text has not been reviewed.
 - The ONNX Runtime Web MIT notice and third-party notices still need to be retrieved and added.
 - The in-app credit's placement and wording are implemented but have not been legally reviewed or approved.
+- **C1: an AGPL-3.0 and DCM772 licence review is required before any sharing or hosting.** That covers the AGPL-3.0 obligations for the fine-tuned weights and any hosted build, and the unstated DCM772 annotation licence. Until then the model is personal-use, localhost-only (owner decision 31). The Phase 2 review waiver above does not cover C1.
+- C1's revision and provenance are self-asserted (a local training run), with no external origin to compare against. The pinned SHA-256 is the content identity.

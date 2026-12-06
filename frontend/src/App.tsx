@@ -11,12 +11,12 @@ import { preloadImage, preloadWindow } from "./reader/preloading/images";
 import { ReaderControls, ReaderSpeed, SPEEDS } from "./reader/ReaderControls";
 import { ReaderStage } from "./reader/ReaderStage";
 import { adaptRfdetrPanelBoxes } from "./reader/inference/geometry";
-import { browserAspectError, checkMangaModelAvailability, createBrowserDetectionRequest, decodeRawPageBitmap, dropSubPixelCandidates, inferenceDeadlinePhase, MangaInferenceWorker, runWithInferenceDeadline, type InferenceProgress } from "./reader/inference/browser-detection";
-import { modelIdentity, type MangaPanelManifest } from "./reader/inference/manifest";
+import { browserAspectError, checkModelAvailability, createBrowserDetectionRequest, decodeRawPageBitmap, dropSubPixelCandidates, inferenceDeadlinePhase, INFERENCE_TIMEOUT_MS, PanelInferenceWorker, runWithInferenceDeadline, type InferenceProgress } from "./reader/inference/browser-detection";
+import { browserModelForContentType, browserModelLabel, modelIdentity, type BrowserPanelManifest } from "./reader/inference/manifest";
 import { panelPositionLabel } from "./reader/reader-labels";
 import { isTypingTarget, logicalStep, readerKeyAction, verticalPageIndex, type Side } from "./reader/reader-input";
 import { readRtlPreference, writeRtlPreference } from "./reader/reading-prefs";
-import { effectiveDetectionProvider, FrameRevisionConflictError, persistDetectionProvider, readDetectionProvider, requestServerDetection, saveFrames, submitBrowserDetection, type DetectionProvider, type PageFrameState } from "./reader/frames-api";
+import { effectiveDetectionProvider, fetchPageFrames, FrameRevisionConflictError, isEmptyResultKeptFrames, persistDetectionProvider, readDetectionProvider, requestServerDetection, saveFrames, submitBrowserDetection, type DetectionProvider, type PageFrameState } from "./reader/frames-api";
 
 const API = "/api/v1";
 
@@ -122,12 +122,16 @@ export function App() {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [imageError, setImageError] = useState("");
   const [importContentType, setImportContentType] = useState<"comic" | "manga" | "webtoon">("comic");
-  const [detectionProvider, setDetectionProvider] = useState<DetectionProvider>(() => readDetectionProvider(safeLocalStorage()));
-  const [mangaManifest, setMangaManifest] = useState<MangaPanelManifest | null>(null);
-  const [localInferenceStatus, setLocalInferenceStatus] = useState("Checking same-origin Manga model availability…");
+  // Per-content-type opt-in (design §2.2): the Phase 2 key keeps meaning Manga and never enables Comic.
+  const [detectionProviders, setDetectionProviders] = useState<Record<Comic["contentType"], DetectionProvider>>(() => {
+    const storage = safeLocalStorage();
+    return { comic: readDetectionProvider(storage, "comic"), manga: readDetectionProvider(storage, "manga"), webtoon: "server" };
+  });
+  // Validated manifests and availability text, keyed by pinned registry entry key; checked lazily per open comic.
+  const [browserModels, setBrowserModels] = useState<Record<string, { manifest: BrowserPanelManifest | null; status: string }>>({});
   const changingRef = useRef(false);
   const queuedNavigation = useRef<-1 | 1 | null>(null);
-  const inferenceWorkerRef = useRef<MangaInferenceWorker | null>(null);
+  const inferenceWorkerRef = useRef<PanelInferenceWorker | null>(null);
   const activeComicIdRef = useRef<string | null>(null);
   const chromeTimerRef = useRef<number | undefined>(undefined);
   const chromeBlockedRef = useRef(false);
@@ -140,27 +144,37 @@ export function App() {
     void loadComics();
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    void checkMangaModelAvailability().then((manifest) => {
-      if (!active) return;
-      setMangaManifest(manifest);
-      setLocalInferenceStatus("Same-origin Manga model is available; it will be SHA-256 verified in the worker before session creation.");
-    }).catch((cause) => {
-      if (!active) return;
-      setMangaManifest(null);
-      setLocalInferenceStatus(cause instanceof Error ? cause.message : "Same-origin Manga model is unavailable.");
-    });
-    return () => {
-      active = false;
-      inferenceWorkerRef.current?.dispose();
-      inferenceWorkerRef.current = null;
-    };
+  useEffect(() => () => {
+    inferenceWorkerRef.current?.dispose();
+    inferenceWorkerRef.current = null;
   }, []);
 
+  const openContentType = comic?.contentType;
+  const openBrowserModel = openContentType ? browserModelForContentType(openContentType) : null;
   useEffect(() => {
-    persistDetectionProvider(safeLocalStorage(), detectionProvider);
-  }, [detectionProvider]);
+    // Only the open comic's content type is checked, so a Manga reader never probes the Comic model.
+    const entry = openBrowserModel;
+    if (!entry || browserModels[entry.key]) return;
+    const label = browserModelLabel(entry);
+    setBrowserModels((current) => ({ ...current, [entry.key]: { manifest: null, status: `Checking same-origin ${label} model availability…` } }));
+    void checkModelAvailability(entry).then((manifest) => {
+      setBrowserModels((current) => ({ ...current, [entry.key]: {
+        manifest,
+        status: `Same-origin ${label} model is available; it will be SHA-256 verified in the worker before session creation.`,
+      } }));
+    }).catch((cause) => {
+      setBrowserModels((current) => ({ ...current, [entry.key]: {
+        manifest: null,
+        status: cause instanceof Error ? cause.message : `Same-origin ${label} model is unavailable.`,
+      } }));
+    });
+  }, [openBrowserModel, browserModels]);
+
+  useEffect(() => {
+    const storage = safeLocalStorage();
+    persistDetectionProvider(storage, detectionProviders.manga, "manga");
+    persistDetectionProvider(storage, detectionProviders.comic, "comic");
+  }, [detectionProviders]);
 
   useEffect(() => {
     function navigate(event: KeyboardEvent) {
@@ -537,7 +551,7 @@ export function App() {
   ): Promise<FocusFrame[]> {
     if (!comic) throw new Error("Open a comic before detecting frames.");
     const comicId = comic.id;
-    const provider = effectiveDetectionProvider(comic.contentType, detectionProvider);
+    const provider = effectiveDetectionProvider(comic.contentType, detectionProviders[comic.contentType]);
     const pageNumber = page.number;
     if (provider === "server") {
       onProgress("Contacting server detector…");
@@ -552,11 +566,15 @@ export function App() {
       return detected.frames;
     }
 
-    if (!mangaManifest) throw new Error(`Local Manga inference is unavailable: ${localInferenceStatus}`);
+    const entry = browserModelForContentType(comic.contentType);
+    if (!entry) throw new Error("On-device detection is not available for this content type.");
+    const modelLabel = browserModelLabel(entry);
+    const modelState = browserModels[entry.key];
+    if (!modelState?.manifest) throw new Error(`Local ${modelLabel} inference is unavailable: ${modelState?.status ?? `Checking same-origin ${modelLabel} model availability…`}`);
     const revision = page.revision;
-    const manifest = mangaManifest;
+    const manifest = modelState.manifest;
     // Same bound as the Go route's 422 unsupported_aspect, checked first so no inference is wasted.
-    const aspectError = browserAspectError(page.width, page.height);
+    const aspectError = browserAspectError(page.width, page.height, modelLabel);
     if (aspectError) throw new Error(aspectError);
     // One overall deadline covers decode, model load/verification, preprocessing, and inference.
     const { image, inference } = await runWithInferenceDeadline(signal, async (deadlineSignal, setPhase) => {
@@ -571,16 +589,16 @@ export function App() {
       if (deadlineSignal.aborted) { bitmap.close(); throw abortError(); }
       const decoded = { naturalWidth: bitmap.width, naturalHeight: bitmap.height };
       setPhase("starting the inference worker");
-      const worker = inferenceWorkerRef.current ?? (inferenceWorkerRef.current = new MangaInferenceWorker());
+      const worker = inferenceWorkerRef.current ?? (inferenceWorkerRef.current = new PanelInferenceWorker());
       const result = await worker.run(bitmap, manifest, deadlineSignal, (progress: InferenceProgress) => {
-        setPhase(inferenceDeadlinePhase(progress.phase));
+        setPhase(inferenceDeadlinePhase(progress.phase, modelLabel));
         const percentage = progress.percent === undefined ? "" : ` ${progress.percent}%`;
-        onProgress(`${inferencePhase(progress.phase)}${percentage}`);
+        onProgress(`${inferencePhase(progress.phase, modelLabel)}${percentage}`);
       });
       return { image: decoded, inference: result };
-    });
+    }, INFERENCE_TIMEOUT_MS, modelLabel);
     if (signal.aborted) throw abortError();
-    const identity = modelIdentity(mangaManifest);
+    const identity = modelIdentity(manifest);
     const pageSizedCandidates = dropSubPixelCandidates(inference.candidates, image.naturalWidth, image.naturalHeight);
     const localFrames = adaptRfdetrPanelBoxes(pageSizedCandidates, comic.readingDirection, identity.modelRevision);
     const candidates = localFrames.map((frame) => ({
@@ -599,8 +617,16 @@ export function App() {
     onCommitStart();
     let detected: PageFrameState;
     try {
-      detected = await submitBrowserDetection(fetch, API, comicId, pageNumber, request, reset);
+      detected = await submitBrowserDetection(fetch, API, comicId, pageNumber, request, reset, modelLabel);
     } catch (cause) {
+      // No panels found (a cover or ad page) on a page that already has frames: the server keeps them.
+      // Show the kept frames with a notice instead of an error.
+      if (isEmptyResultKeptFrames(cause)) {
+        const kept = await fetchPageFrames(fetch, API, comicId, pageNumber);
+        if (activeComicIdRef.current === comicId) applyPageState(pageNumber, kept, kept.frames.some((frame) => frame.isEnabled));
+        onProgress(`No panels found on this page with ${modelLabel}; your existing frames were kept.`);
+        return kept.frames;
+      }
       // A revision conflict carries the reloaded server frames; other failures leave state untouched so a
       // later save against the stale revision surfaces as a conflict instead of overwriting server frames.
       if (cause instanceof FrameRevisionConflictError && cause.latest && activeComicIdRef.current === comicId) {
@@ -612,7 +638,7 @@ export function App() {
       applyPageState(pageNumber, detected, true);
       setPanelIndex(0);
     }
-    onProgress(`Saved ${detected.frames.length} Manga candidates with ${providerSummary}.${inference.storageNote ? ` Note: ${inference.storageNote}` : ""}`);
+    onProgress(`Saved ${detected.frames.length} ${modelLabel} candidates with ${providerSummary}.${inference.storageNote ? ` Note: ${inference.storageNote}` : ""}`);
     return detected.frames;
   }
 
@@ -730,8 +756,10 @@ export function App() {
       ? panelPositionLabel(pageIndex + 1, panelIndex, activeFrames(page).length)
       : `${pageIndex + 1} / ${pages.length}`;
     if (editingFrames) {
-      const editorDetectionProvider = effectiveDetectionProvider(comic.contentType, detectionProvider);
-      return <><FrameEditor key={page.number} title={comic.title} pageLabel={`Page ${pageIndex + 1} of ${pages.length}`} theme={theme} onToggleTheme={toggleTheme} image={page.image_url} initialFrames={page.frames} reviewStatus={page.reviewStatus || "unreviewed"} detectionReport={page.detectionReport || { warnings: [], panelCount: page.frames.length, coverage: 0, averageConfidence: 0 }} contentType={comic.contentType} detectionProvider={editorDetectionProvider} localInferenceAvailable={!!mangaManifest} localInferenceStatus={localInferenceStatus} localModelSizeBytes={mangaManifest?.source.size_bytes} onDetectionProviderChange={setDetectionProvider} onCancel={() => setEditingFrames(false)}
+      const editorDetectionProvider = effectiveDetectionProvider(comic.contentType, detectionProviders[comic.contentType]);
+      const editorBrowserModel = browserModelForContentType(comic.contentType);
+      const editorModelState = editorBrowserModel ? browserModels[editorBrowserModel.key] : undefined;
+      return <><FrameEditor key={page.number} title={comic.title} pageLabel={`Page ${pageIndex + 1} of ${pages.length}`} theme={theme} onToggleTheme={toggleTheme} image={page.image_url} initialFrames={page.frames} reviewStatus={page.reviewStatus || "unreviewed"} detectionReport={page.detectionReport || { warnings: [], panelCount: page.frames.length, coverage: 0, averageConfidence: 0 }} contentType={comic.contentType} detectionProvider={editorDetectionProvider} browserModel={editorBrowserModel} localInferenceAvailable={!!editorModelState?.manifest} localInferenceStatus={editorModelState?.status ?? "Checking same-origin model availability…"} localModelSizeBytes={editorModelState?.manifest?.source.size_bytes} onDetectionProviderChange={(provider) => setDetectionProviders((current) => ({ ...current, [comic.contentType]: provider }))} onCancel={() => setEditingFrames(false)}
         onPreviousPage={pageIndex > 0 ? () => editorPage(pageIndex - 1) : undefined}
         onNextPage={pageIndex < pages.length - 1 ? () => editorPage(pageIndex + 1) : undefined} onExport={(format) => { window.location.href = `${API}/comics/${comic.id}/training-export?format=${format}`; }} onApprove={async (approved) => {
         const response = await fetch(`${API}/comics/${comic.id}/pages/${page.number}/${approved ? "approve" : "unapprove"}`, { method: "POST" });
@@ -907,18 +935,18 @@ function safeLocalStorage(): Storage | undefined {
   }
 }
 
-function inferencePhase(phase: string): string {
+function inferencePhase(phase: string, label: string): string {
   const labels: Record<string, string> = {
-    loading: "Loading and verifying Manga model…",
-    downloading: "Downloading Manga model…",
-    "verified-cache": "Verifying cached Manga model…",
+    loading: `Loading and verifying ${label} model…`,
+    downloading: `Downloading ${label} model…`,
+    "verified-cache": `Verifying cached ${label} model…`,
     verified: "Model SHA-256 verified; preparing session…",
-    ready: "Manga inference session ready…",
-    preprocessing: "Preparing Manga page tensor…",
-    inference: "Running Manga model locally…",
-    complete: "Manga model inference complete…",
+    ready: `${label} inference session ready…`,
+    preprocessing: `Preparing ${label} page tensor…`,
+    inference: `Running ${label} model locally…`,
+    complete: `${label} model inference complete…`,
   };
-  return labels[phase] ?? "Running local Manga inference…";
+  return labels[phase] ?? `Running local ${label} inference…`;
 }
 
 function abortError(): Error {

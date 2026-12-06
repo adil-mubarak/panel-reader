@@ -72,3 +72,38 @@ export async function matchesSha256(buffer: ArrayBuffer, expected: string): Prom
 export function approximateDownloadSize(sizeBytes: number): string {
   return `~${Math.round(sizeBytes / 1_000_000)} MB`;
 }
+
+/** Path prefix of the digest-keyed verified-model cache entries (`/__verified_panel_model__/<sha256>`). */
+export const VERIFIED_MODEL_PATH_PREFIX = "/__verified_panel_model__/";
+
+type PurgeableCache = Pick<Cache, "keys" | "delete">;
+
+/**
+ * Deletes verified-model cache entries whose SHA-256 is not in `pinnedSha256s` (design §4.3), for
+ * example a revoked or replaced model. Only digest-keyed `__verified_panel_model__` entries are
+ * considered; any other key is left alone. Best effort: errors are swallowed and never block
+ * inference. Returns the deleted keys.
+ */
+export async function purgeUnpinnedModels(cache: PurgeableCache | null, pinnedSha256s: ReadonlySet<string>): Promise<string[]> {
+  if (!cache) return [];
+  const deleted: string[] = [];
+  let requests: readonly Request[];
+  try {
+    requests = await cache.keys();
+  } catch {
+    return deleted;
+  }
+  for (const request of requests) {
+    let pathname: string;
+    try {
+      pathname = new URL(request.url).pathname;
+    } catch {
+      continue;
+    }
+    if (!pathname.startsWith(VERIFIED_MODEL_PATH_PREFIX)) continue;
+    const digest = pathname.slice(VERIFIED_MODEL_PATH_PREFIX.length).toLowerCase();
+    if (pinnedSha256s.has(digest)) continue;
+    if (await cache.delete(request).catch(() => false)) deleted.push(request.url);
+  }
+  return deleted;
+}
