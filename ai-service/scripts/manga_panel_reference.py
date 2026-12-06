@@ -47,6 +47,18 @@ ALPHA_MODES = {"RGBA", "RGBa", "LA", "La", "PA"}
 OPAQUE_MODES = {"1", "L", "P", "RGB"}
 
 
+def installed_version(package: str) -> str:
+    """Installed distribution version, or "not installed".
+
+    A caller-supplied session_factory (as in the unit tests) can run without
+    onnxruntime installed; the CLI path always has it.
+    """
+    try:
+        return importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -439,7 +451,7 @@ def run_reference(
             "python": sys.version.split()[0],
             "numpy": np.__version__,
             "pillow": importlib.metadata.version("Pillow"),
-            "onnxruntime": importlib.metadata.version("onnxruntime"),
+            "onnxruntime": installed_version("onnxruntime"),
         },
         "detections": detections,
     }
