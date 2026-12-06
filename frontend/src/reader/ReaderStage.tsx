@@ -31,6 +31,7 @@ export function ReaderStage(props: Props) {
   const propsRef = useRef(props);
   propsRef.current = props;
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const [chromeInsets, setChromeInsets] = useState({ top: 0, bottom: 0 });
   const [previous, setPrevious] = useState<ReaderPage | null>(null);
   const currentRef = useRef(props.page);
   const frames = props.page.frames.filter((frame) => frame.isEnabled).sort((a, b) => a.order - b.order);
@@ -52,10 +53,31 @@ export function ReaderStage(props: Props) {
     return () => observer.disconnect();
   }, []);
 
-  const padding = Math.min(48, viewport.width * .04, viewport.height * .04);
-  const base = props.mode === "panel"
-    ? calculateCamera({ viewportWidth: viewport.width, viewportHeight: viewport.height, pageWidth: props.page.width, pageHeight: props.page.height, frame: focus, padding, maxScale: 8 })
-    : fitCamera(props.page, viewport, padding, props.fit);
+  // Measure the reader chrome (top bar and dock) that overlays this stage.
+  useEffect(() => {
+    const shell = stageRef.current?.closest(".reader-shell");
+    const top = shell?.querySelector<HTMLElement>(".r-top") ?? null;
+    const bottom = shell?.querySelector<HTMLElement>(".r-bottom") ?? null;
+    const measure = () => setChromeInsets((current) => {
+      const next = { top: top?.offsetHeight ?? 0, bottom: bottom?.offsetHeight ?? 0 };
+      return current.top === next.top && current.bottom === next.bottom ? current : next;
+    });
+    measure();
+    const observer = new ResizeObserver(measure);
+    if (top) observer.observe(top);
+    if (bottom) observer.observe(bottom);
+    return () => observer.disconnect();
+  }, []);
+
+  // The reader's top bar and dock overlay the stage. Fit the frame into the band between them so
+  // neither covers it. Their layout height does not change when they auto-hide (they only slide
+  // out), so the camera stays still when the chrome hides or reappears.
+  const visible = { width: viewport.width, height: Math.max(1, viewport.height - chromeInsets.top - chromeInsets.bottom) };
+  const padding = Math.min(48, visible.width * .04, visible.height * .04);
+  const fitted = props.mode === "panel"
+    ? calculateCamera({ viewportWidth: visible.width, viewportHeight: visible.height, pageWidth: props.page.width, pageHeight: props.page.height, frame: focus, padding, maxScale: 8 })
+    : fitCamera(props.page, visible, padding, props.fit);
+  const base = { ...fitted, y: fitted.y + chromeInsets.top };
   const scale = base.scale * props.zoom;
   const transform = `translate3d(${base.x + props.pan.x}px, ${base.y + props.pan.y}px, 0) scale(${scale})`;
 
