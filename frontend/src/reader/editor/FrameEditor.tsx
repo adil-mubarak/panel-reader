@@ -1,9 +1,14 @@
-import { PointerEvent, useEffect, useRef, useState } from "react";
+import { CSSProperties, PointerEvent, useEffect, useRef, useState } from "react";
+import { ThemeButton } from "../../library/Library";
+import type { Theme } from "../../theme";
+import { Icon } from "../../ui/Icon";
 import { FocusFrame, defaultFrame, frameBounds } from "../engine/camera";
 import { FrameOverlay } from "../debug/FrameOverlay";
 import { FrameRevisionConflictError } from "../frames-api";
 import { approximateDownloadSize } from "../inference/model-store";
 import { newRectanglePlacement } from "./frame-placement";
+import { saveThenNavigate } from "./editor-navigation";
+import { editorKeyAction, isTypingTarget } from "../reader-input";
 
 interface DragState {
   index: number;
@@ -24,7 +29,11 @@ interface DetectionReport {
   recoveredPanelCount?: number;
 }
 
-export function FrameEditor({ image, initialFrames, reviewStatus, detectionReport, contentType, detectionProvider, localInferenceAvailable, localInferenceStatus, localModelSizeBytes, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel }: {
+export function FrameEditor({ title, pageLabel, theme, onToggleTheme, image, initialFrames, reviewStatus, detectionReport, contentType, detectionProvider, localInferenceAvailable, localInferenceStatus, localModelSizeBytes, onDetectionProviderChange, onSave, onDetect, onApprove, onExport, onCancel, onPreviousPage, onNextPage }: {
+  title: string;
+  pageLabel: string;
+  theme: Theme;
+  onToggleTheme: () => void;
   image: string;
   initialFrames: FocusFrame[];
   reviewStatus: string;
@@ -40,6 +49,9 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   onApprove: (approved: boolean) => Promise<void>;
   onExport: (format: "yolo" | "coco") => void;
   onCancel: () => void;
+  /** Open the neighbouring page in the editor; called only after this page saved. Undefined at the ends. */
+  onPreviousPage?: () => Promise<void>;
+  onNextPage?: () => Promise<void>;
 }) {
   const [frames, setFrames] = useState(() => initialFrames.map((frame) => ({ ...frame })));
   const [selected, setSelected] = useState(0);
@@ -62,7 +74,13 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   const detectionAbortRef = useRef<AbortController | null>(null);
   const committingDetectionRef = useRef(false);
   const mountedRef = useRef(true);
+  const dirtyRef = useRef(false);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const [navigating, setNavigating] = useState(false);
+  const navigatingRef = useRef(false);
+  const keyHandlerRef = useRef<(event: KeyboardEvent) => void>(() => undefined);
   framesRef.current = frames;
+  dirtyRef.current = dirty;
 
   useEffect(() => {
     if (!dirty || drag || detecting) return;
@@ -76,6 +94,12 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
       mountedRef.current = false;
       if (!committingDetectionRef.current) detectionAbortRef.current?.abort();
     };
+  }, []);
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => keyHandlerRef.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
   }, []);
 
   useEffect(() => {
@@ -278,23 +302,84 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
     setSelected(target);
   }
 
-  async function save() {
-    if (savingRef.current || detectingRef.current) return false;
+  function save(): Promise<boolean> {
+    if (detectingRef.current) return Promise.resolve(false);
+    // An autosave already running covers the latest frames it captured; callers wait for its result.
+    if (savingRef.current) return saveInFlightRef.current ?? Promise.resolve(false);
     savingRef.current = true;
     setSaving(true);
     setError("");
+    const run = (async () => {
+      try {
+        await onSave(framesRef.current.map((frame, index) => ({ ...frame, order: index + 1, source: frame.source === "detected" ? "manual_edited" : frame.source })));
+        setDirty(false);
+        dirtyRef.current = false;
+        return true;
+      } catch (cause) {
+        if (!reloadAfterConflict(cause)) setError(cause instanceof Error ? cause.message : "Could not save frames.");
+        return false;
+      } finally {
+        savingRef.current = false;
+        saveInFlightRef.current = null;
+        setSaving(false);
+      }
+    })();
+    // Page navigation waits on an autosave that is already running instead of racing it.
+    saveInFlightRef.current = run;
+    return run;
+  }
+
+  /** Previous/next page: flush pending edits first and stay on this page if saving fails or conflicts. */
+  async function goToPage(navigate: (() => Promise<void>) | undefined) {
+    if (!navigate || navigatingRef.current || detectingRef.current) return;
+    navigatingRef.current = true;
+    setNavigating(true);
     try {
-      await onSave(framesRef.current.map((frame, index) => ({ ...frame, order: index + 1, source: frame.source === "detected" ? "manual_edited" : frame.source })));
-      setDirty(false);
-      return true;
+      await saveThenNavigate({ inFlight: () => saveInFlightRef.current, isDirty: () => dirtyRef.current, save, navigate });
     } catch (cause) {
-      if (!reloadAfterConflict(cause)) setError(cause instanceof Error ? cause.message : "Could not save frames.");
-      return false;
+      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "Could not open that page.");
     } finally {
-      savingRef.current = false;
-      setSaving(false);
+      navigatingRef.current = false;
+      if (mountedRef.current) setNavigating(false);
     }
   }
+
+  function nudge(dx: number, dy: number, repeat: boolean) {
+    if (!frames[selected]) return;
+    const apply = (current: FocusFrame[]) => current.map((frame, index) => {
+      if (index !== selected) return frame;
+      const source = frame.source === "detected" ? "manual_edited" as const : frame.source === "manual_edited" ? frame.source : "manual" as const;
+      if (frame.shapeType === "polygon" && frame.polygon.length >= 3) {
+        const bounds = frameBounds(frame);
+        const ax = clamp(dx, -bounds.x, 1 - bounds.x - bounds.width);
+        const ay = clamp(dy, -bounds.y, 1 - bounds.y - bounds.height);
+        return { ...frame, polygon: frame.polygon.map((point) => ({ x: point.x + ax, y: point.y + ay })), source };
+      }
+      return { ...frame, x: clamp(frame.x + dx, 0, 1 - frame.width), y: clamp(frame.y + dy, 0, 1 - frame.height), source };
+    });
+    // Holding an arrow key repeats; only the first press records an undo step.
+    if (repeat) { setFrames(apply); setDirty(true); } else commit(apply);
+  }
+
+  keyHandlerRef.current = (event: KeyboardEvent) => {
+    if (detectingRef.current || navigatingRef.current || event.defaultPrevented) return;
+    // Dialogs (confirm prompts are native) and the shortcuts list own their keys.
+    if ((event.target as Element | null)?.closest?.("[role='dialog'], [role='alertdialog']")) return;
+    const active = document.activeElement;
+    const canvasFocus = !active || active === document.body || !!active.closest(".editor-canvas-wrap");
+    const action = editorKeyAction({ key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, repeat: event.repeat, typing: isTypingTarget(event.target) }, { frameCount: frames.length, selected, canvasFocus });
+    if (!action) return;
+    event.preventDefault();
+    switch (action.type) {
+      case "undo": undoChange(); break;
+      case "redo": redoChange(); break;
+      case "delete": removeFrame(); break;
+      case "add": addFrame(); break;
+      case "duplicate": duplicateFrame(); break;
+      case "select": setSelected(action.index); setSelectedFrames(new Set([action.index])); break;
+      case "nudge": nudge(action.dx, action.dy, action.repeat); break;
+    }
+  };
 
   function updateActive(patch: Partial<FocusFrame>) {
     commit((current) => current.map((frame, index) => index === selected ? { ...frame, ...patch, source: frame.source === "detected" ? "manual_edited" : "manual" } : frame));
@@ -403,108 +488,153 @@ export function FrameEditor({ image, initialFrames, reviewStatus, detectionRepor
   }
 
   const active = frames[selected];
+  const blocked = detecting ? { pointerEvents: "none" as const } : undefined;
+  const saveState = saving ? "saving" : dirty ? "dirty" : "saved";
   return (
-    <section className="frame-editor-shell">
-      <aside className="editor-tools">
-        <div><span className="tool-kicker">Frame editor</span><strong>Correct the reading path</strong></div>
-        <p>Choose a frame, then drag its center to move it or its corner to resize it. Changes auto-save after you finish editing.</p>
-        {contentType === "manga" && <div className="provider-settings">
-          <label>Auto detect provider
-            <select aria-label="Auto detect provider" aria-describedby="provider-help provider-credit" value={detectionProvider} disabled={detecting || saving} onChange={(event) => onDetectionProviderChange(event.target.value as "server" | "browser")}>
-              <option value="server">Server detection (default)</option>
-              <option value="browser" disabled={!localInferenceAvailable}>On-device Manga model</option>
-            </select>
-          </label>
-          <small id="provider-help">
-            {localInferenceAvailable
-              ? `On-device detection downloads the model once (${approximateDownloadSize(localModelSizeBytes ?? 120_592_688)}) and keeps it in this browser's storage. It runs locally; there is no server/cloud fallback on error.`
-              : localInferenceStatus}
-          </small>
-          <p className="provider-credit" id="provider-credit">
-            Panel detection by <a href="https://huggingface.co/forkger/manga-panel-rfdetr" target="_blank" rel="noopener noreferrer">Manga Panel Detector (forkger)</a>, trained on <a href="http://www.manga109.org/" target="_blank" rel="noopener noreferrer">Manga109-s</a>.
-            {" "}Fine-tuned from <a href="https://github.com/roboflow/rf-detr" target="_blank" rel="noopener noreferrer">RF-DETR</a> (Roboflow, Apache-2.0).
-            {" "}Model <a href="/models/LICENSE" target="_blank" rel="noopener">license</a> and <a href="/models/NOTICE" target="_blank" rel="noopener">notice</a>; full credits in <a href="/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">third-party notices</a>.
-          </p>
-        </div>}
-        <div className="editor-actions" style={{ pointerEvents: detecting ? "none" : undefined }}>
-          <button className="detect-action" disabled={detecting || saving} onClick={() => void detect()}>{detecting ? committingDetection ? "Submitting candidates…" : "Detecting..." : "Auto detect"}</button>
-          {detecting && !committingDetection && <button onClick={cancelDetection} style={{ pointerEvents: "auto" }}>Cancel detection</button>}
-          <button disabled={active?.shapeType !== "rectangle"} onClick={() => splitFrame("horizontal")}>Split ↕</button>
-          <button disabled={active?.shapeType !== "rectangle"} onClick={() => splitFrame("vertical")}>Split ↔</button>
-          <button disabled={selectedFrames.size < 2} onClick={mergeFrames}>Merge</button>
-          <button onClick={addFrame}>+ Rectangle</button>
-          <button onClick={addPolygon}>+ Polygon</button>
-          <button onClick={addFullPage}>Full page</button>
-          <button onClick={duplicateFrame}>Duplicate</button>
-          <button disabled={frames.length <= 1} onClick={removeFrame}>Delete</button>
-          <button disabled={selected === 0} onClick={() => reorder(-1)}>Earlier</button>
-          <button disabled={selected === frames.length - 1} onClick={() => reorder(1)}>Later</button>
-          <button disabled={!undo.length} onClick={undoChange}>Undo</button>
-          <button disabled={!redo.length} onClick={redoChange}>Redo</button>
-        </div>
-        <ol className="frame-list" style={{ pointerEvents: detecting ? "none" : undefined }}>
-          {frames.map((frame, index) => <li draggable key={index} onDragStart={() => setDraggedOrder(index)} onDragOver={(event) => event.preventDefault()} onDrop={() => dropOrder(index)}><button className={selected === index ? "active" : ""} onClick={() => toggleSelected(index)}><span className={`selection-dot${selectedFrames.has(index) ? " selected" : ""}`} />Frame {index + 1}{frame.confidence !== undefined && <small className={frame.confidence < .5 ? "low" : frame.confidence < .85 ? "review" : "likely"}>{Math.round(frame.confidence * 100)}%</small>}</button></li>)}
-        </ol>
-        <section className={`review-card status-${reviewStatus}`} style={{ pointerEvents: detecting ? "none" : undefined }}>
-          <div><span>Page review</span><strong>{reviewStatus.replaceAll("_", " ")}</strong></div>
-          <dl><div><dt>Coverage</dt><dd>{Math.round((detectionReport.coverage || 0) * 100)}%</dd></div><div><dt>Frames</dt><dd>{detectionReport.panelCount || frames.length}</dd></div>{detectionReport.aiCandidateCount !== undefined && <div><dt>AI</dt><dd>{detectionReport.aiCandidateCount}</dd></div>}{detectionReport.structuralCandidateCount !== undefined && <div><dt>Structure</dt><dd>{detectionReport.structuralCandidateCount}</dd></div>}{!!detectionReport.recoveredPanelCount && <div><dt>Recovered</dt><dd>+{detectionReport.recoveredPanelCount}</dd></div>}</dl>
-          {!!detectionReport.warnings?.length && <ul>{detectionReport.warnings.map((warning) => <li key={warning}>{warning.replaceAll("_", " ")}</li>)}</ul>}
-          <button disabled={approving || dirty} onClick={() => void approve()}>{approving ? "Updating..." : reviewStatus === "approved" ? "Unapprove page" : "Approve page"}</button>
-          <div className="export-actions"><button onClick={() => onExport("yolo")}>Export YOLO</button><button onClick={() => onExport("coco")}>Export COCO</button></div>
-        </section>
-        {active && <div className="frame-properties" style={{ pointerEvents: detecting ? "none" : undefined }}>
-          <label>Name<input value={active.name} onChange={(event) => updateActive({ name: event.target.value })} /></label>
-          <label>Type<select value={active.frameType} onChange={(event) => updateActive({ frameType: event.target.value as FocusFrame["frameType"] })}><option value="panel">Panel</option><option value="full_page">Full page</option><option value="focus">Focus</option><option value="speech">Speech</option><option value="object">Object</option></select></label>
-          <label>Fit<select value={active.fitMode} onChange={(event) => updateActive({ fitMode: event.target.value as FocusFrame["fitMode"] })}><option value="contain">Contain</option><option value="cover">Cover</option></select></label>
-          <label>Padding <output>{active.paddingPercent}%</output><input type="range" min="0" max="50" value={active.paddingPercent} onChange={(event) => updateActive({ paddingPercent: Number(event.target.value) })} /></label>
-          <label>Mask <output>{Math.round(active.maskOpacity * 100)}%</output><input type="range" min="0" max="1" step="0.05" value={active.maskOpacity} onChange={(event) => updateActive({ maskOpacity: Number(event.target.value) })} /></label>
-          <label>Transition <output>{active.transitionDurationMs} ms</output><input type="range" min="0" max="1200" step="25" value={active.transitionDurationMs} onChange={(event) => updateActive({ transitionDurationMs: Number(event.target.value) })} /></label>
-          <label className="check-label"><input type="checkbox" checked={active.isEnabled} onChange={(event) => updateActive({ isEnabled: event.target.checked })} /> Enabled</label>
-          {(active.confidence !== undefined || active.modelVersion) && <div className="detection-confidence"><span>Detection source</span><strong>{detectorLabel(active.modelVersion)}</strong><small>{active.confidence !== undefined ? `${Math.round(active.confidence * 100)}% confidence - ${active.confidence >= .85 ? "likely correct" : active.confidence >= .5 ? "review recommended" : "low confidence"}` : "Structural panel candidate"}</small></div>}
-          {active.shapeType === "polygon" && <fieldset className="polygon-points"><legend>Polygon points</legend>{active.polygon.map((point, index) => <div key={index}><span>{index + 1}</span><input aria-label={`Point ${index + 1} X`} type="number" min="0" max="1" step="0.01" value={point.x} onChange={(event) => updatePoint(index, "x", Number(event.target.value))} /><input aria-label={`Point ${index + 1} Y`} type="number" min="0" max="1" step="0.01" value={point.y} onChange={(event) => updatePoint(index, "y", Number(event.target.value))} /><button disabled={active.polygon.length <= 3} onClick={() => removePoint(index)}>×</button></div>)}<button onClick={addPoint}>+ Point</button></fieldset>}
-        </div>}
-        <div className="save-status">{saving ? "Saving..." : dirty ? "Unsaved changes" : "Saved"}</div>
-        {detecting && detectionProgress && <p className="status" role="status" aria-live="polite">{detectionProgress}</p>}
-        {!detecting && detectionSummary && <p className="muted" role="status">{detectionSummary}</p>}
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="editor-commit"><button onClick={done}>Done</button><button className="save" disabled={saving || !dirty} onClick={() => void save()}>{saving ? "Saving..." : "Save now"}</button></div>
-      </aside>
-      <div className="editor-canvas-wrap" style={{ pointerEvents: detecting ? "none" : undefined }}>
-        <div className="editor-canvas" onPointerMove={moveDrag} onPointerUp={() => { if (!detectingRef.current) setDrag(null); }} onPointerCancel={() => { if (!detectingRef.current) setDrag(null); }}>
-          <img src={image} alt="Page being framed" draggable={false} />
-          <FrameOverlay frames={frames} selected={selected} onSelect={setSelected} />
-          {active && active.shapeType === "rectangle" && (
-            <div className="editable-frame" style={{ left: `${frameBounds(active).x * 100}%`, top: `${frameBounds(active).y * 100}%`, width: `${frameBounds(active).width * 100}%`, height: `${frameBounds(active).height * 100}%` }}>
-              <button className="move-handle" aria-label="Move selected frame" onPointerDown={(event) => startDrag(event, "move")} />
-              {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map((side) => <button className={`resize-handle handle-${side}`} aria-label={`Resize frame from ${side}`} key={side} onPointerDown={(event) => startDrag(event, side)} />)}
-            </div>
-          )}
-          {active && active.shapeType === "polygon" && (
-            <div className="editable-polygon">
-              <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                <polygon points={active.polygon.map((point) => `${point.x * 100},${point.y * 100}`).join(" ")} />
-              </svg>
-              <button
-                className="polygon-move-handle"
-                aria-label="Move complete polygon frame"
-                style={{ left: `${(frameBounds(active).x + frameBounds(active).width / 2) * 100}%`, top: `${(frameBounds(active).y + frameBounds(active).height / 2) * 100}%` }}
-                onPointerDown={(event) => startDrag(event, "polygon-move")}
-              />
-              {active.polygon.map((point, index) => (
+    <section className="frame-editor-shell" aria-label="Frame editor">
+      <header className="e-top">
+        <button className="icon-btn" data-tip="Back to reader" aria-label="Done" onClick={done}><Icon name="back" /></button>
+        <div className="title"><strong>Frame editor</strong><span>{title} · {pageLabel}</span></div>
+        <span className={`save-pill save-status ${saveState}`}><i aria-hidden="true" />{saving ? "Saving..." : dirty ? "Unsaved changes" : "Saved"}</span>
+        <div className="spacer" />
+        <button className="btn hide-sm" aria-label="Previous page (saves first)" disabled={!onPreviousPage || detecting || navigating} onClick={() => void goToPage(onPreviousPage)}><Icon name="back" />Page</button>
+        <button className="btn hide-sm" aria-label="Next page (saves first)" disabled={!onNextPage || detecting || navigating} onClick={() => void goToPage(onNextPage)}>Page<Icon name="next" /></button>
+        <button className="icon-btn" data-tip="Undo (Ctrl+Z)" aria-label="Undo" disabled={!undo.length || detecting} onClick={undoChange}><Icon name="undo" /></button>
+        <button className="icon-btn" data-tip="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={!redo.length || detecting} onClick={redoChange}><Icon name="redo" /></button>
+        <ThemeButton theme={theme} onToggle={onToggleTheme} className="icon-btn hide-sm" />
+        <button className="btn hide-sm" disabled={saving || !dirty} onClick={() => void save()}>{saving ? "Saving..." : "Save now"}</button>
+        {detecting && !committingDetection && <button className="btn" onClick={cancelDetection}>Cancel detection</button>}
+        <button className="btn btn-primary detect-action" disabled={detecting || saving} onClick={() => void detect()}><Icon name="wand" />{detecting ? committingDetection ? "Submitting candidates…" : "Detecting..." : "Auto detect"}</button>
+      </header>
+      <div className="e-body">
+        <nav className="e-tools" aria-label="Frame tools" style={blocked}>
+          <button className="icon-btn" data-tip="Add rectangle (N)" data-tip-side="right" aria-label="Add rectangle frame" onClick={addFrame}><Icon name="rect" /></button>
+          <button className="icon-btn" data-tip="Add polygon" data-tip-side="right" aria-label="Add polygon frame" onClick={addPolygon}><Icon name="polygon" /></button>
+          <button className="icon-btn" data-tip="Full-page frame" data-tip-side="right" aria-label="Add full page frame" onClick={addFullPage}><Icon name="full" /></button>
+          <button className="icon-btn" data-tip="Duplicate (D)" data-tip-side="right" aria-label="Duplicate frame" onClick={duplicateFrame}><Icon name="copy" /></button>
+          <hr />
+          <button className="icon-btn" data-tip="Split horizontally" data-tip-side="right" aria-label="Split horizontally" disabled={active?.shapeType !== "rectangle"} onClick={() => splitFrame("horizontal")}><Icon name="split-h" /></button>
+          <button className="icon-btn" data-tip="Split vertically" data-tip-side="right" aria-label="Split vertically" disabled={active?.shapeType !== "rectangle"} onClick={() => splitFrame("vertical")}><Icon name="split-v" /></button>
+          <button className="icon-btn" data-tip="Merge selected" data-tip-side="right" aria-label="Merge selected frames" disabled={selectedFrames.size < 2} onClick={mergeFrames}><Icon name="merge" /></button>
+          <hr />
+          <button className="icon-btn" data-tip="Read earlier" data-tip-side="right" aria-label="Read earlier" disabled={selected === 0} onClick={() => reorder(-1)}><Icon name="up" /></button>
+          <button className="icon-btn" data-tip="Read later" data-tip-side="right" aria-label="Read later" disabled={selected === frames.length - 1} onClick={() => reorder(1)}><Icon name="down" /></button>
+          <hr />
+          <button className="icon-btn danger" data-tip="Delete (Del)" data-tip-side="right" aria-label="Delete selected frames" disabled={frames.length <= 1} onClick={removeFrame}><Icon name="trash" /></button>
+        </nav>
+        <div className="editor-canvas-wrap" style={blocked} tabIndex={0} role="group" aria-label="Frame canvas" aria-describedby="canvas-keys">
+          <div className={`editor-canvas${detecting ? " scanning" : ""}`} onPointerMove={moveDrag} onPointerUp={() => { if (!detectingRef.current) setDrag(null); }} onPointerCancel={() => { if (!detectingRef.current) setDrag(null); }}>
+            <img src={image} alt="Page being framed" draggable={false} />
+            <FrameOverlay frames={frames} selected={selected} onSelect={setSelected} />
+            {active && active.shapeType === "rectangle" && (
+              <div className="editable-frame" style={{ left: `${frameBounds(active).x * 100}%`, top: `${frameBounds(active).y * 100}%`, width: `${frameBounds(active).width * 100}%`, height: `${frameBounds(active).height * 100}%` }}>
+                <button className="move-handle" aria-label="Move selected frame" onPointerDown={(event) => startDrag(event, "move")} />
+                {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map((side) => <button className={`resize-handle handle-${side}`} aria-label={`Resize frame from ${side}`} key={side} onPointerDown={(event) => startDrag(event, side)} />)}
+              </div>
+            )}
+            {active && active.shapeType === "polygon" && (
+              <div className="editable-polygon">
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                  <polygon points={active.polygon.map((point) => `${point.x * 100},${point.y * 100}`).join(" ")} />
+                </svg>
                 <button
-                  className="polygon-vertex-handle"
-                  aria-label={`Move polygon point ${index + 1}`}
-                  key={index}
-                  style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}
-                  onPointerDown={(event) => startDrag(event, "vertex", index)}
-                >{index + 1}</button>
-              ))}
-            </div>
-          )}
+                  className="polygon-move-handle"
+                  aria-label="Move complete polygon frame"
+                  style={{ left: `${(frameBounds(active).x + frameBounds(active).width / 2) * 100}%`, top: `${(frameBounds(active).y + frameBounds(active).height / 2) * 100}%` }}
+                  onPointerDown={(event) => startDrag(event, "polygon-move")}
+                />
+                {active.polygon.map((point, index) => (
+                  <button
+                    className="polygon-vertex-handle"
+                    aria-label={`Move polygon point ${index + 1}`}
+                    key={index}
+                    style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}
+                    onPointerDown={(event) => startDrag(event, "vertex", index)}
+                  >{index + 1}</button>
+                ))}
+              </div>
+            )}
+          </div>
+          <p className="canvas-hint glass">Choose a frame, then drag its center to move it or its corner to resize it. Changes auto-save after you finish editing.</p>
+          <p className="sr-only" id="canvas-keys">Tab and Shift+Tab select the next or previous frame. Arrow keys nudge the selected frame; hold Shift for a larger step. N adds a frame, D duplicates, Delete removes, Ctrl+Z undoes.</p>
         </div>
+        <aside className="e-side">
+          {(detecting && detectionProgress || (!detecting && detectionSummary) || error) && <section className="panel-sec status-sec">
+            {detecting && detectionProgress && <p className="status-line" role="status" aria-live="polite">{detectionProgress}</p>}
+            {!detecting && detectionSummary && <p className="muted" role="status">{detectionSummary}</p>}
+            {error && <p className="error" role="alert">{error}</p>}
+          </section>}
+          {contentType === "manga" && <section className="panel-sec provider-settings">
+            <div className="sec-head"><h3>Detection</h3></div>
+            <label className="field"><span>Auto detect provider</span>
+              <select className="select" aria-label="Auto detect provider" aria-describedby="provider-help provider-credit" value={detectionProvider} disabled={detecting || saving} onChange={(event) => onDetectionProviderChange(event.target.value as "server" | "browser")}>
+                <option value="server">Server detection (default)</option>
+                <option value="browser" disabled={!localInferenceAvailable}>On-device Manga model</option>
+              </select>
+            </label>
+            <small id="provider-help">
+              {localInferenceAvailable
+                ? `On-device detection downloads the model once (${approximateDownloadSize(localModelSizeBytes ?? 120_592_688)}) and keeps it in this browser's storage. It runs locally; there is no server/cloud fallback on error.`
+                : localInferenceStatus}
+            </small>
+            <p className="provider-credit" id="provider-credit">
+              Panel detection by <a href="https://huggingface.co/forkger/manga-panel-rfdetr" target="_blank" rel="noopener noreferrer">Manga Panel Detector (forkger)</a>, trained on <a href="http://www.manga109.org/" target="_blank" rel="noopener noreferrer">Manga109-s</a>.
+              {" "}Fine-tuned from <a href="https://github.com/roboflow/rf-detr" target="_blank" rel="noopener noreferrer">RF-DETR</a> (Roboflow, Apache-2.0).
+              {" "}Model <a href="/models/LICENSE" target="_blank" rel="noopener">license</a> and <a href="/models/NOTICE" target="_blank" rel="noopener">notice</a>; full credits in <a href="/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">third-party notices</a>.
+            </p>
+          </section>}
+          <section className="panel-sec" style={blocked}>
+            <div className="sec-head"><h3>Reading order</h3><span className="sec-count">{frames.length} frame{frames.length === 1 ? "" : "s"}</span></div>
+            <ol className="frame-list">
+              {frames.map((frame, index) => {
+                const confidence = frame.confidence === undefined ? null : frame.confidence < .5 ? "low" : frame.confidence < .85 ? "review" : "likely";
+                return <li draggable key={index} className={draggedOrder !== null && draggedOrder !== index ? "drop-ok" : undefined} onDragStart={() => setDraggedOrder(index)} onDragOver={(event) => event.preventDefault()} onDrop={() => dropOrder(index)} onDragEnd={() => setDraggedOrder(null)}>
+                  <button className={`frame-item${selected === index ? " sel" : selectedFrames.has(index) ? " multi" : ""}${frame.isEnabled ? "" : " off"}`} aria-pressed={selectedFrames.has(index)} onClick={() => toggleSelected(index)}>
+                    <span className="grip" aria-hidden="true"><Icon name="grip" /></span>
+                    <span className="num" aria-hidden="true">{index + 1}</span>
+                    <span className="nm">Frame {index + 1}<small>{frame.name} · {frame.frameType.replaceAll("_", " ")}</small></span>
+                    {frame.confidence !== undefined && <small className={`conf ${confidence}`}>{Math.round(frame.confidence * 100)}%</small>}
+                  </button>
+                </li>;
+              })}
+            </ol>
+          </section>
+          {active && <section className="panel-sec frame-properties" style={blocked}>
+            <div className="sec-head"><h3>Frame {selected + 1}</h3>
+              <label className="switch-label">Enabled<span className="switch"><input type="checkbox" checked={active.isEnabled} onChange={(event) => updateActive({ isEnabled: event.target.checked })} /><span aria-hidden="true" /></span></label>
+            </div>
+            <label className="field"><span>Name</span><input className="input" value={active.name} onChange={(event) => updateActive({ name: event.target.value })} /></label>
+            <div className="two">
+              <label className="field"><span>Type</span><select className="select" value={active.frameType} onChange={(event) => updateActive({ frameType: event.target.value as FocusFrame["frameType"] })}><option value="panel">Panel</option><option value="full_page">Full page</option><option value="focus">Focus</option><option value="speech">Speech</option><option value="object">Object</option></select></label>
+              <label className="field"><span>Fit</span><select className="select" value={active.fitMode} onChange={(event) => updateActive({ fitMode: event.target.value as FocusFrame["fitMode"] })}><option value="contain">Contain</option><option value="cover">Cover</option></select></label>
+            </div>
+            <Slider label="Padding" value={active.paddingPercent} display={`${active.paddingPercent}%`} min={0} max={50} step={1} onChange={(value) => updateActive({ paddingPercent: value })} />
+            <Slider label="Mask" value={active.maskOpacity} display={`${Math.round(active.maskOpacity * 100)}%`} min={0} max={1} step={0.05} onChange={(value) => updateActive({ maskOpacity: value })} />
+            <Slider label="Transition" value={active.transitionDurationMs} display={`${active.transitionDurationMs} ms`} min={0} max={1200} step={25} onChange={(value) => updateActive({ transitionDurationMs: value })} />
+            {(active.confidence !== undefined || active.modelVersion) && <div className="detect-src">
+              <div className="meter" style={{ "--v": active.confidence !== undefined ? Math.round(active.confidence * 100) : 100, "--c": active.confidence === undefined ? "var(--faint)" : active.confidence >= .85 ? "var(--teal)" : active.confidence >= .5 ? "var(--accent)" : "var(--rose)" } as CSSProperties} aria-hidden="true"><span>{active.confidence !== undefined ? Math.round(active.confidence * 100) : "—"}</span></div>
+              <div><span className="label">Detection source</span><strong>{detectorLabel(active.modelVersion)}</strong><small>{active.confidence !== undefined ? `${Math.round(active.confidence * 100)}% confidence - ${active.confidence >= .85 ? "likely correct" : active.confidence >= .5 ? "review recommended" : "low confidence"}` : "Structural panel candidate"}</small></div>
+            </div>}
+            {active.shapeType === "polygon" && <fieldset className="polygon-points"><legend>Polygon points</legend>{active.polygon.map((point, index) => <div key={index}><span>{index + 1}</span><input className="input" aria-label={`Point ${index + 1} X`} type="number" min="0" max="1" step="0.01" value={point.x} onChange={(event) => updatePoint(index, "x", Number(event.target.value))} /><input className="input" aria-label={`Point ${index + 1} Y`} type="number" min="0" max="1" step="0.01" value={point.y} onChange={(event) => updatePoint(index, "y", Number(event.target.value))} /><button className="icon-btn sm" aria-label={`Remove point ${index + 1}`} disabled={active.polygon.length <= 3} onClick={() => removePoint(index)}><Icon name="x" /></button></div>)}<button className="btn btn-sm" onClick={addPoint}><Icon name="plus" />Point</button></fieldset>}
+          </section>}
+          <section className={`panel-sec review-card status-${reviewStatus}`} style={blocked}>
+            <div className="sec-head"><h3>Page review</h3><span className={`status ${reviewStatus}`}>{reviewStatus === "approved" && <Icon name="check" />}{reviewStatus.replaceAll("_", " ")}</span></div>
+            <dl className="metrics"><div className="metric"><dt>Coverage</dt><dd>{Math.round((detectionReport.coverage || 0) * 100)}%</dd></div><div className="metric"><dt>Frames</dt><dd>{detectionReport.panelCount || frames.length}</dd></div>{detectionReport.aiCandidateCount !== undefined && <div className="metric"><dt>AI</dt><dd>{detectionReport.aiCandidateCount}</dd></div>}{detectionReport.structuralCandidateCount !== undefined && <div className="metric"><dt>Structure</dt><dd>{detectionReport.structuralCandidateCount}</dd></div>}{!!detectionReport.recoveredPanelCount && <div className="metric"><dt>Recovered</dt><dd>+{detectionReport.recoveredPanelCount}</dd></div>}</dl>
+            {!!detectionReport.warnings?.length && <ul className="warnings">{detectionReport.warnings.map((warning) => <li key={warning}><Icon name="alert" />{warning.replaceAll("_", " ")}</li>)}</ul>}
+            <button className={`btn${reviewStatus === "approved" ? "" : " btn-primary"}`} disabled={approving || dirty} onClick={() => void approve()}>{reviewStatus !== "approved" && <Icon name="check" />}{approving ? "Updating..." : reviewStatus === "approved" ? "Unapprove page" : "Approve page"}</button>
+            <div className="export-row"><button className="btn btn-sm" onClick={() => onExport("yolo")}><Icon name="download" />Export YOLO</button><button className="btn btn-sm" onClick={() => onExport("coco")}><Icon name="download" />Export COCO</button></div>
+          </section>
+          <div className="editor-pages"><button className="btn" aria-label="Previous page (saves first)" disabled={!onPreviousPage || detecting || navigating} onClick={() => void goToPage(onPreviousPage)}><Icon name="back" />Page</button><button className="btn" aria-label="Next page (saves first)" disabled={!onNextPage || detecting || navigating} onClick={() => void goToPage(onNextPage)}>Page<Icon name="next" /></button></div>
+          <div className="editor-commit"><button className="btn" onClick={done}>Done</button><button className="btn btn-primary" disabled={saving || !dirty} onClick={() => void save()}>{saving ? "Saving..." : "Save now"}</button></div>
+        </aside>
       </div>
     </section>
   );
+}
+
+function Slider({ label, value, display, min, max, step, onChange }: { label: string; value: number; display: string; min: number; max: number; step: number; onChange: (value: number) => void }) {
+  const fill = max > min ? ((value - min) / (max - min)) * 100 : 0;
+  return <label className="slider-field"><span className="top"><span>{label}</span><output>{display}</output></span><input type="range" min={min} max={max} step={step} value={value} style={{ "--p": `${fill}%` } as CSSProperties} onChange={(event) => onChange(Number(event.target.value))} /></label>;
 }
 
 function clamp(value: number, minimum: number, maximum: number) {
