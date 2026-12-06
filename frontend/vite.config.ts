@@ -6,15 +6,15 @@ import react from "@vitejs/plugin-react";
 // Production Content-Security-Policy (security finding F7). Dev is left unrestricted because Vite
 // HMR and React Refresh rely on inline scripts and a WebSocket.
 // - 'wasm-unsafe-eval': ONNX Runtime Web compiles its WASM backend in the inference worker.
-// - fonts.googleapis.com / fonts.gstatic.com: styles.css imports the DM Sans / DM Serif Display web fonts.
+// - Fonts (Fraunces, Plus Jakarta Sans) are bundled from @fontsource-variable packages and served same-origin.
 const cspDirectives = [
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "worker-src 'self'",
   "connect-src 'self'",
   "img-src 'self' blob: data:",
-  "style-src 'self' https://fonts.googleapis.com",
-  "font-src https://fonts.gstatic.com",
+  "style-src 'self'",
+  "font-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'self'",
@@ -78,6 +78,10 @@ const apiProxyTarget = process.env.PANEL_READER_API_PROXY ?? "http://127.0.0.1:8
 
 export default defineConfig({
   plugins: [react(), productionCsp(), thirdPartyNotices()],
+  build: {
+    // Never inline fonts as data: URIs; the production CSP only allows same-origin font files.
+    assetsInlineLimit: (filePath) => (/\.woff2?$/.test(filePath) ? false : undefined),
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,
